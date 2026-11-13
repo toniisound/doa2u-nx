@@ -16,6 +16,8 @@
 #include <windows.h>
 #else
 #include "win32_compat.h"
+#include <dirent.h>
+#include <errno.h>
 #include <pthread.h>
 #endif
 
@@ -1215,16 +1217,16 @@ static int try_open_host_directory(char *host_path, size_t host_path_size)
     return 0;
 }
 
+static bool path_is_delete_pending(const char *path);
+
+#ifdef _WIN32
 static int host_directory_is_empty(const char *path)
 {
     char pattern[MAX_PATH_LEN];
     WIN32_FIND_DATAA data;
     snprintf(pattern, sizeof pattern, "%s\\*", path);
     HANDLE find = FindFirstFileA(pattern, &data);
-    /* Windows lists "." and ".." even in an empty directory; a POSIX host
-       whose file system lists neither (the Switch's SD card) finds nothing
-       there, which is an empty directory, not a failed enumeration. */
-    if (find == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND ? 1 : -1;
+    if (find == INVALID_HANDLE_VALUE) return -1;
     int empty = 1;
     do {
         if (strcmp(data.cFileName, ".") != 0 &&
@@ -1236,6 +1238,36 @@ static int host_directory_is_empty(const char *path)
     FindClose(find);
     return empty;
 }
+#else
+/* POSIX hosts read the folder directly: the Switch's SD card lists neither
+   . nor .., which FindFirstFileA's emulation cannot tell from a failure.
+   Files already marked for deletion with this folder do not keep it full:
+   the game marks a profile's files and then the profile itself. */
+static int host_directory_is_empty(const char *path)
+{
+    char host[MAX_PATH_LEN];
+    snprintf(host, sizeof host, "%s", path);
+    for (char *c = host; *c != '\0'; ++c) if (*c == '\\') *c = '/';
+    DIR *directory = opendir(host);
+    if (directory == NULL) {
+        fprintf(stderr, "recomp kernel: cannot list '%s' (errno %d)\n", host, errno);
+        return -1;
+    }
+    int empty = 1;
+    for (struct dirent *item; (item = readdir(directory)) != NULL;) {
+        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) continue;
+        char child[MAX_PATH_LEN];
+        snprintf(child, sizeof child, "%s/%s", path, item->d_name);
+        char child_backslash[MAX_PATH_LEN];
+        snprintf(child_backslash, sizeof child_backslash, "%s\\%s", path, item->d_name);
+        if (path_is_delete_pending(child) || path_is_delete_pending(child_backslash)) continue;
+        empty = 0;
+        break;
+    }
+    closedir(directory);
+    return empty;
+}
+#endif
 
 static bool path_is_delete_pending(const char *path)
 {
