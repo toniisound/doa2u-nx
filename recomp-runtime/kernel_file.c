@@ -1221,7 +1221,10 @@ static int host_directory_is_empty(const char *path)
     WIN32_FIND_DATAA data;
     snprintf(pattern, sizeof pattern, "%s\\*", path);
     HANDLE find = FindFirstFileA(pattern, &data);
-    if (find == INVALID_HANDLE_VALUE) return -1;
+    /* Windows lists "." and ".." even in an empty directory; a POSIX host
+       whose file system lists neither (the Switch's SD card) finds nothing
+       there, which is an empty directory, not a failed enumeration. */
+    if (find == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND ? 1 : -1;
     int empty = 1;
     do {
         if (strcmp(data.cFileName, ".") != 0 &&
@@ -1938,8 +1941,16 @@ static bool handle_profile_mutation_information(
                 const bool set = host != INVALID_HANDLE_VALUE &&
                     SetFileInformationByHandle(host, FileBasicInfo, &info, sizeof info);
                 if (host != INVALID_HANDLE_VALUE) CloseHandle(host);
+#ifdef __SWITCH__
+                /* The SD card keeps no settable times or attributes: what the
+                   game sets here is cosmetic, and failing it made DOA2U abandon
+                   (and then try to delete) every new save. */
+                *status = RECOMP_STATUS_SUCCESS;
+                *policy = set ? "profile-basic-information-set" : "profile-basic-information-ignored";
+#else
                 *status = set ? RECOMP_STATUS_SUCCESS : STATUS_ACCESS_DENIED;
                 *policy = set ? "profile-basic-information-set" : "profile-basic-information-set-failed";
+#endif
             }
         }
         return true;
