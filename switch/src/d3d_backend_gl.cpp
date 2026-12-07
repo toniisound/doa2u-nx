@@ -2882,10 +2882,10 @@ constexpr int kQuickResolutions = 1 + static_cast<int>(sizeof kQuickHeights / si
 constexpr uint32_t kDynamicSteps[] = {360u, 432u, 504u, 576u, 648u, 720u};  // doa5u-nx's, 360 the lowest
 constexpr int kDynamicStepCount = static_cast<int>(sizeof kDynamicSteps / sizeof kDynamicSteps[0]);
 constexpr uint32_t kDynamicStart = 576u;
-constexpr double kDynamicWindowMs = 100.0;
-constexpr double kDynamicDownMs = 12.5;
-constexpr double kDynamicUpMs = 10.5;
-constexpr double kDynamicSettleSeconds = 0.2;  // timestamps lag a few frames behind a change
+constexpr double kDynamicWindowMs = 50.0;     // three frames
+constexpr double kDynamicDownMs = 12.0;
+constexpr double kDynamicUpMs = 10.0;
+constexpr double kDynamicSettleSeconds = 0.1;  // timestamps lag a few frames behind a change
 constexpr double kDynamicHoldSeconds = 2.0;
 
 struct QuickMenuState {
