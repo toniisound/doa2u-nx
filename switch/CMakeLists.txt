@@ -156,23 +156,32 @@ message(STATUS "Generated ${_missing_count} fail-loud stubs for absent snapshot 
 # Runner
 # ---------------------------------------------------------------------------
 set(_runtime_sources
-    # recomp_runner_objects (recomp-runtime/CMakeLists.txt), minus the
-    # Windows/SDL input host, which input_host_switch.c replaces, and UPnP,
-    # which netplay_upnp_switch.c replaces
-    runner.cpp program_adapters.c program_manual.c netplay_guest.c
+    # recomp_runner_objects (recomp-runtime/CMakeLists.txt, 0.7.1), minus the
+    # Windows/SDL input host, which input_host_switch.c replaces, and the
+    # jukebox's disc import, which needs SDL's file dialog and processes
+    # (switch_runtime_stubs.c says it is unavailable)
+    runner.cpp program_adapters.c program_manual.c
+    game_decomp.c game_render_xform.c game_render_mesh.c game_render_state.c game_fighter_mesh.c game_fighter_pose.c
+    game_math.c game_render_draw.c game_library_hot.c
     d3d8_adapter.c d3d8_state_adapter.c d3d8_resource_adapter.c d3d8_draw_adapter.c
     d3d_device_model.c d3d_light_model.c d3d_render_state_model.c d3d_card_model.c
-    d3d_frame_model.c d3d_tile_model.c d3d_vertex_shader_model.c perf_overlay.c
+    d3d_frame_model.c d3d_tile_model.c d3d_vertex_shader_model.c perf_overlay.c netplay_stats.c
     dsound_api_adapter.c dsound_device_model.c dsound_buffer_adapter.c
     dsound_buffer_model.c dsound_effects_adapter.c dsound_effects_image.c dsound_mix_model.c
-    xbox_adpcm.c mwply_adapter.c sfd_movie.c sfd_format.c movie_color_model.c adx_decoder.c stage_select.c
+    xbox_adpcm.c mwply_adapter.c sfd_movie.c sfd_format.c movie_color_model.c stage_select.c
     input_model.c input_adapter.c input_pulse_source.c
-    synctest.c synctest_modules.c rollback.c replay.c netplay.c netplay_room.c netplay_names.c netplay_menu.cpp
-    netplay_menu_room.cpp netplay_menu_find.cpp cpu_costume.c unlock_profile.c pc_settings.c
-    pc_settings_store.cpp runner_assets.c menu_quit.c quit_icon.c
-    netplay_settings.cpp netplay_profile.cpp netplay_session.cpp game_state.c overlay.c
-    free_camera.c free_camera_adapter.c scene_freeze.c scene_freeze_adapter.c quit_prompt.c
-    host_diagnostics.cpp
+    synctest.c synctest_modules.c rollback.c netplay.c netplay_names.c rebind.cpp cpu_costume.c combo_hud.c
+    frame_data.c game_hud_text.c hit_voice.c ko_replay.c hold_feedback.c frame_meter.c
+    unlock_profile.c pc_settings.c button_config.c controller_names.c select_memory.cpp
+    pc_settings_store.cpp settings_file.cpp runner_assets.c menu_quit.c menu_categories.c quit_icon.c
+    jukebox.c jukebox_toast.c fight_menu.c story_roster.c vs_cpu.c
+    netplay_profile.cpp netplay_session.cpp game_state.c overlay.c
+    live_client.c live_identity.c live_bridge.cpp
+    free_camera.c free_camera_adapter.c free_camera_input.c free_camera_object.c
+    scene_freeze.c scene_freeze_adapter.c quit_prompt.c
+    host_diagnostics.cpp live_fight.c live_fight_rules.c
+    # Xbox Live: the guest XOnline/XNet API and its one socket
+    live_xapi.c live_xapi_stats.c live_backend.c live_backend_local.c live_transport.c live_game_datagram.c
     # recomp_keyboard: portable despite its name; no keys are ever down here
     input_keyboard_win32.c
     # recomp_portable_math
@@ -183,7 +192,7 @@ set(_runtime_sources
     runtime.c stop_report.c guest_heap.c guest_snapshot.c xapi_clock.cpp native_fiber.c
     fiber_model.c fiber_adapter.c
     kernel_config.c kernel_crypto.c kernel_debug.c kernel_device.c
-    kernel_dispatch.c kernel_file.c kernel_interrupt.c kernel_memory.c
+    kernel_dispatch.c kernel_file.c kernel_interrupt.c kernel_memory.c mod_loader.c adx_encoder.c adx_decoder.c
     kernel_ordinals.c kernel_rtl.c kernel_startup.c kernel_thread.c kernel_video.c
     device_model.c apu_model.c ohci_model.c directory_model.c symbolic_link_model.c
     save_transaction.cpp win32_compat.c fiber_switch_arm64.S
@@ -193,7 +202,9 @@ set(_runtime_sources
     audio_reverb.cpp dsound_hrtf.c
     # recomp_d3d_presenter's shared draw pieces; the presenter driver and
     # backend come with DOA2U_NX_PRESENTER below
-    d3d_draw_model.c d3d_texture_model.c d3d_vblank.cpp overlay_text.c screenshot.c)
+    d3d_draw_model.c d3d_texture_model.c d3d_vblank.cpp d3d_shader_cache.cpp
+    d3d_interp.cpp d3d_interp_math.cpp d3d_interp_pacing.cpp d3d_interp_runner.cpp
+    overlay_text.c screenshot.c)
 list(TRANSFORM _runtime_sources PREPEND "${RUNTIME}/")
 
 # Sofdec movies decode their MPEG-1 video with pl_mpeg (MIT), patched for
@@ -320,7 +331,8 @@ add_executable(doa2u-nx
     "${NX_SRC}/profile.cpp"
     "${NX_SRC}/input_host_switch.c"
     "${NX_SRC}/audio_output_switch.cpp"
-    "${NX_SRC}/netplay_upnp_switch.c"
+    "${NX_SRC}/switch_runtime_stubs.c"
+    "${NX_SRC}/switch_runtime_stubs_cpp.cpp"
     ${DOA2U_NX_PRESENTER_SOURCES}
     "${_missing_source}"
     ${_recomp_program_sources}

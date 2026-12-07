@@ -12,6 +12,8 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#elif defined(__SWITCH__)
+#include <switch.h>
 #elif defined(__APPLE__)
 #include <stdlib.h>
 #else
@@ -31,6 +33,10 @@ static inline bool recomp_platform_random_bytes(uint8_t *out, size_t size)
         out += chunk;
         size -= chunk;
     }
+    return true;
+#elif defined(__SWITCH__)
+    /* doa2u-nx: the console's CSRNG, seeded by the kernel. */
+    randomGet(out, size);
     return true;
 #elif defined(__APPLE__)
     arc4random_buf(out, size);

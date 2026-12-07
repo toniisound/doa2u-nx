@@ -356,11 +356,10 @@ void notePresent(PresenterThread &thread)
     const D3dCaptureStats capture = d3d_capture_take_stats();
     const double per_frame_mb = 1.0 / (1048576.0 * frames);
     std::fprintf(stderr, "recomp capture: per frame commands=%.0f copied=%.2fMB (geometry %.2fMB)"
-        " compared=%.2fMB trusted=%.2fMB direct=%.2fMB stable=%.2fMB add=%.2fms\n",
+        " resident=%.2fMB direct=%.2fMB stable=%.2fMB\n",
         double(capture.commands) / frames, capture.copied_bytes * per_frame_mb,
-        capture.copied_geometry_bytes * per_frame_mb, capture.compared_bytes * per_frame_mb,
-        capture.trusted_bytes * per_frame_mb, capture.direct_bytes * per_frame_mb,
-        capture.stable_bytes * per_frame_mb, capture.add_ms / frames);
+        capture.copied_geometry_bytes * per_frame_mb, capture.resident_bytes * per_frame_mb,
+        capture.direct_bytes * per_frame_mb, capture.stable_bytes * per_frame_mb);
     if (&recomp_draw_adapter_draws != nullptr && recomp_draw_adapter_phase_ns != nullptr) {
         const double per_frame_ms = 1.0 / (1.0e6 * frames);
         std::fprintf(stderr, "recomp draw adapter: per frame draws=%.0f indices=%.2fms state=%.2fms"
@@ -398,9 +397,6 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
         thread->pacing = performance != nullptr && std::strcmp(performance, "1") == 0;
         const char *wait = std::getenv("RECOMP_VISIBILITY_WAIT");
         thread->visibility_wait = wait != nullptr && std::strcmp(wait, "1") == 0;
-        // RECOMP_CAPTURE_COMPARE_TEXTURES=1 compares every texture reuse again.
-        const char *compare = std::getenv("RECOMP_CAPTURE_COMPARE_TEXTURES");
-        D3dCapturePacket::setTrustTextures(compare == nullptr || std::strcmp(compare, "1") != 0);
         // RECOMP_CAPTURE_COPY_TEXTURES=1 copies textures into each packet again.
         const char *copy = std::getenv("RECOMP_CAPTURE_COPY_TEXTURES");
         D3dCapturePacket::setDirectTextures(copy == nullptr || std::strcmp(copy, "1") != 0);
@@ -481,6 +477,10 @@ RecompD3dPresenterError recomp_d3d_presenter_release_memory(
     auto &thread = *active_thread;
     error = status(thread);
     if (error != RECOMP_D3D_PRESENTER_OK) return error;
+    // 0.7: standing texture bytes live in every packet; the open one drops its own.
+    for (size_t i = 0u; i < 3u; ++i) {
+        if (i != thread.open) thread.packets[i].dropResident(base, size);
+    }
     return thread.packets[thread.open].addRelease(base, size);
 }
 
@@ -492,6 +492,10 @@ RecompD3dPresenterError recomp_d3d_presenter_invalidate_textures(
     auto &thread = *active_thread;
     error = status(thread);
     if (error != RECOMP_D3D_PRESENTER_OK) return error;
+    // 0.7: standing texture bytes live in every packet; the open one drops its own.
+    for (size_t i = 0u; i < 3u; ++i) {
+        if (i != thread.open) thread.packets[i].dropResident(base, size);
+    }
     return thread.packets[thread.open].addInvalidate(base, size);
 }
 
@@ -600,12 +604,18 @@ bool recomp_d3d_presenter_present_ready(RecompD3dPresenter *presenter)
 }
 
 /* PC Settings' live quality: the Switch picks its scale at boot. */
-void recomp_d3d_presenter_set_quality(float scale, uint32_t msaa, bool smaa)
+void recomp_d3d_presenter_set_quality(float scale, uint32_t msaa, bool smaa, float sharpen, bool ao)
 {
-    d3d_backend_set_quality(scale, msaa, smaa);
+    d3d_backend_set_quality(scale, msaa, smaa, sharpen, ao);
 }
 
 bool recomp_d3d_presenter_quality_live()
 {
     return d3d_backend_quality_live();
+}
+
+/* PC Settings Display Mode: the console has one fullscreen output. */
+void recomp_d3d_presenter_set_display_mode(unsigned mode)
+{
+    d3d_backend_set_display_mode(mode);
 }

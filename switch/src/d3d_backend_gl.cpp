@@ -186,8 +186,14 @@ constexpr uint64_t kTargetByteLimit = 64u * 1024u * 1024u;
 constexpr uint32_t kMaxTextureSize = 16384u;
 constexpr uint32_t kMaxVolumeSize = 2048u;
 constexpr float kMipLodBiasMin = -16.0f, kMipLodBiasMax = 15.99f;
-constexpr uint32_t kProgramFloats = 192u * 4u;
-constexpr uint32_t kTransformFloats = kRecompD3dDrawConstantFloats - kProgramFloats;
+/* The draw constants' four blocks (d3d_draw_shader.h, 0.7): Transform (b0,
+   every draw), ProgramConstants (b1, vertex programs), LightingConstants (b2)
+   and ExtraTransform (b3, reflections and projected stages), each uploaded
+   only when the draw's shader reads it. */
+constexpr uint32_t kTransformFloats = kRecompD3dDrawCoreFloats;
+constexpr uint32_t kProgramFloats = kRecompD3dDrawProgramFloats;
+constexpr uint32_t kLightingFloats = kRecompD3dDrawLightingFloats;
+constexpr uint32_t kExtraFloats = kRecompD3dDrawExtraFloats;
 /* Segment bytes are always written right after they are sized, so growing
    them need not zero them first (std::vector's resize would). */
 template <typename T>
@@ -210,7 +216,7 @@ constexpr uint32_t kUniformRingBytes = 16u * 1024u * 1024u;
 /* Uniform buffer bindings (d3d_shader_compiler.h): vertex slot n is binding n,
    fragment slot n is binding n + 2. */
 // Both stages' blocks share these bindings (d3d_shader_compiler.cpp).
-constexpr GLuint kTransformBinding = 0u, kProgramBinding = 1u;
+constexpr GLuint kTransformBinding = 0u, kProgramBinding = 1u, kLightingBinding = 2u, kExtraBinding = 3u;
 constexpr GLuint kGammaBinding = 4u;
 
 /* With UPPER_LEFT clip control GL still breaks rasterization ties in its own
@@ -309,6 +315,7 @@ struct ShaderKey {
     uint32_t program_count;
     uint64_t program_hash;
     uint8_t coverage_only, scaled_depth_bias, sample_depth_bias, projected_stages;
+    uint8_t alpha_discard, per_pixel_lighting;
 };
 
 struct ShaderKeyHash {
@@ -376,6 +383,8 @@ struct QueuedDraw {
     GLuint samplers[4]{};
     uint32_t uniform_offset = 0u;
     uint32_t program_offset = UINT32_MAX;
+    uint32_t lighting_offset = UINT32_MAX;
+    uint32_t extra_offset = UINT32_MAX;
     float blend_constants[4]{};
     uint8_t stencil_ref = 0u;
     float viewport[6]{};
@@ -1373,6 +1382,8 @@ ShaderKey makeShaderKey(const RecompD3dDrawShaderKey &draw_key)
     key.scaled_depth_bias = draw_key.scaled_depth_bias;
     key.sample_depth_bias = draw_key.sample_depth_bias;
     key.projected_stages = draw_key.projected_stages;
+    key.alpha_discard = draw_key.alpha_discard;
+    key.per_pixel_lighting = draw_key.per_pixel_lighting;
     return key;
 }
 
@@ -1617,13 +1628,12 @@ void precompileDrawShaders(RecompD3dPresenter *presenter)
 {
     const auto start = std::chrono::steady_clock::now();
     unsigned compiled = 0u;
-    // The boot FVFs, then 0x142 with projected stages (Tina's ending), as upstream.
-    constexpr size_t boot_count = sizeof kRecompD3dBootDrawFvfs / sizeof kRecompD3dBootDrawFvfs[0];
-    for (size_t i = 0u; i <= boot_count; ++i) {
+    // upstream's boot shaders; the occlusion-count ones (output 1) are SDL_GPU's own.
+    for (const RecompD3dBootDrawShader &boot : kRecompD3dBootDrawShaders) {
         if (presenter->precompile_stop) return;
-        const RecompD3dDrawShaderKey key = i < boot_count
-            ? RecompD3dDrawShaderKey{kRecompD3dBootDrawFvfs[i], 0u, nullptr, false, false, false, false}
-            : RecompD3dDrawShaderKey{0x142u, 0u, nullptr, false, false, false, true};
+        if (boot.output != 0u) continue;
+        const RecompD3dDrawShaderKey key{boot.fvf, 0u, nullptr, false, boot.depth_bias, false,
+            boot.projected_stages};
         RecompD3dVertexLayout layout;
         std::string hlsl, error;
         RecompCompiledShader vertex, fragment;
@@ -1972,6 +1982,7 @@ void flushSegment(RecompD3dPresenter *presenter)
 
         GLuint program = UINT32_MAX, vao = UINT32_MAX;
         uint32_t uniforms = UINT32_MAX, constants_offset = UINT32_MAX;
+        uint32_t lighting_offset = UINT32_MAX, extra_offset = UINT32_MAX;
         uint32_t vertex_offset = UINT32_MAX, vertex_stride = 0u;
         GLuint textures[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
         GLuint samplers[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
@@ -2008,6 +2019,16 @@ void flushSegment(RecompD3dPresenter *presenter)
                 const GLintptr at = uniform_base + constants_offset;
                 glBindBufferRange(GL_UNIFORM_BUFFER, kProgramBinding, presenter->uniform_buffer, at,
                     kProgramFloats * sizeof(float));
+            }
+            if (draw.lighting_offset != UINT32_MAX && draw.lighting_offset != lighting_offset) {
+                lighting_offset = draw.lighting_offset;
+                glBindBufferRange(GL_UNIFORM_BUFFER, kLightingBinding, presenter->uniform_buffer,
+                    uniform_base + lighting_offset, kLightingFloats * sizeof(float));
+            }
+            if (draw.extra_offset != UINT32_MAX && draw.extra_offset != extra_offset) {
+                extra_offset = draw.extra_offset;
+                glBindBufferRange(GL_UNIFORM_BUFFER, kExtraBinding, presenter->uniform_buffer,
+                    uniform_base + extra_offset, kExtraFloats * sizeof(float));
             }
             for (unsigned slot = 0u; slot < 4u; ++slot) {
                 if (draw.textures[slot] != textures[slot]) {
@@ -2153,16 +2174,9 @@ struct DrawBindings {
     int32_t scissor[4];
 };
 
-void buildTransform(const float *constants, float *transform)
-{
-    std::memcpy(transform, constants, 140u * sizeof(float));
-    std::memcpy(transform + 140u, constants + 140u + kProgramFloats, (kTransformFloats - 140u) * sizeof(float));
-}
-
 void queueDraw(RecompD3dPresenter *presenter, GLuint program, GLuint vao, const RasterState &raster,
     const void *vertices, uint32_t vertex_bytes, uint32_t stride, const void *indices, uint32_t index_count,
-    const float *constants, const float *transform, bool program_constants, const DrawBindings &bindings,
-    uint8_t stencil_ref, GLint base_vertex)
+    const RecompD3dDrawConstants &constants, const DrawBindings &bindings, uint8_t stencil_ref, GLint base_vertex)
 {
     Segment &segment = presenter->segment;
     QueuedDraw queued;
@@ -2174,8 +2188,9 @@ void queueDraw(RecompD3dPresenter *presenter, GLuint program, GLuint vao, const 
     queued.index_offset = appendAligned(segment.index_data, indices, index_count * sizeof(uint16_t), 16u);
     queued.index_count = index_count;
     queued.base_vertex = base_vertex;
-    /* As upstream: the Transform buffer is the draw constants without vc[]
-       (buildTransform), which goes to its own buffer; draws often repeat both. */
+    /* The Transform block (constants.core) every draw reads; the other blocks
+       only when the shader reads them. Draws often repeat each. */
+    const float *transform = constants.core;
     constexpr size_t transform_bytes = kTransformFloats * sizeof(float);
     SegmentBytes &uniforms = segment.uniform_data;
     const size_t alignment = static_cast<size_t>(presenter->uniform_align);
@@ -2194,16 +2209,23 @@ void queueDraw(RecompD3dPresenter *presenter, GLuint program, GLuint vao, const 
         segment.recent_transforms[segment.recent_next] = queued.uniform_offset;
         segment.recent_next = (segment.recent_next + 1u) % kRecentTransforms;
     }
-    if (program_constants) {
-        const float *vc = constants + 140u;
-        if (!segment.draws.empty() && segment.draws.back().program_offset != UINT32_MAX &&
-            std::memcmp(uniforms.data() + segment.draws.back().program_offset, vc,
-                kProgramFloats * sizeof(float)) == 0) {
-            queued.program_offset = segment.draws.back().program_offset;
-        } else {
-            queued.program_offset = appendAligned(uniforms, vc, kProgramFloats * sizeof(float), alignment);
+    // A block equal to the previous draw's shares its bytes.
+    const auto block = [&](bool used, const float *values, uint32_t floats, uint32_t QueuedDraw::*field) {
+        if (!used) return;
+        const size_t bytes = floats * sizeof(float);
+        if (!segment.draws.empty()) {
+            const uint32_t previous = segment.draws.back().*field;
+            if (previous != UINT32_MAX && std::memcmp(uniforms.data() + previous, values, bytes) == 0) {
+                queued.*field = previous;
+                return;
+            }
         }
-    }
+        queued.*field = appendAligned(uniforms, values, bytes, alignment);
+    };
+    block(constants.has_program, constants.program, kProgramFloats, &QueuedDraw::program_offset);
+    block(constants.has_lighting || constants.has_pixel_lighting, constants.lighting, kLightingFloats,
+        &QueuedDraw::lighting_offset);
+    block(constants.has_extra_vs || constants.has_extra_ps, constants.extra, kExtraFloats, &QueuedDraw::extra_offset);
     std::copy(std::begin(bindings.textures), std::end(bindings.textures), queued.textures);
     std::copy(std::begin(bindings.samplers), std::end(bindings.samplers), queued.samplers);
     std::copy(std::begin(bindings.blend_constants), std::end(bindings.blend_constants), queued.blend_constants);
@@ -2468,7 +2490,9 @@ RecompD3dPresenterError submitDraw(RecompD3dPresenter *presenter, const RecompD3
     const uint32_t shader_fvf = geometry_line ? 0x44u : draw.fvf;
     // Single-sampled, so the sample-position variant of the scaled bias never applies.
     const RecompD3dDrawShaderKey shader_key{shader_fvf, draw.program_count,
-        draw.program_count ? draw.program : nullptr, false, scaled_bias, false, draw.projected_stage_count != 0u};
+        draw.program_count && draw.program != nullptr ? draw.program->tokens : nullptr, false, scaled_bias, false,
+        draw.projected_stage_count != 0u, recomp_d3d_draw_uses_discard(draw),
+        recomp_d3d_draw_uses_per_pixel_lighting(draw)};
     const ProgramEntry &program = lookupProgram(presenter, shader_key);
     if (program.program == 0u) return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
 
@@ -2603,7 +2627,8 @@ RecompD3dPresenterError submitDraw(RecompD3dPresenter *presenter, const RecompD3
     target_state.viewport[5] = 1.0f;
     target_state.scale_x = bound.scale_x;
     target_state.scale_y = bound.scale_y;
-    float constants[kRecompD3dDrawConstantFloats];
+    // Over 6 KB: kept off the render thread's stack, which runs one draw at a time.
+    static RecompD3dDrawConstants constants;
     if (!recomp_d3d_draw_constants(draw, layout, target_state, texture != 0u, scaled_bias, constants)) {
         return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
     }
@@ -2617,7 +2642,7 @@ RecompD3dPresenterError submitDraw(RecompD3dPresenter *presenter, const RecompD3
     const void *indices = draw.index_bytes;
     uint32_t index_count = draw.index_count;
     if (geometry_line) {
-        const float *style = constants + 140u + kProgramFloats + 340u + 8u;
+        const float *style = constants.core + kRecompD3dDrawStyleOffset;
         const auto fetch = [&](uint16_t index, LineVertex &vertex) {
             if (index >= draw.vertex_count) return false;
             const auto *bytes = static_cast<const uint8_t *>(draw.vertex_bytes) +
@@ -2627,8 +2652,9 @@ RecompD3dPresenterError submitDraw(RecompD3dPresenter *presenter, const RecompD3
             std::memcpy(position, bytes + layout.position_offset, sizeof position);
             std::memcpy(&diffuse, bytes + layout.diffuse_offset, sizeof diffuse);
             for (unsigned column = 0u; column < 4u; ++column) {
-                vertex.clip[column] = position[0] * constants[column] + position[1] * constants[4u + column] +
-                    position[2] * constants[8u + column] + constants[12u + column];
+                vertex.clip[column] = position[0] * constants.core[column] +
+                    position[1] * constants.core[4u + column] + position[2] * constants.core[8u + column] +
+                    constants.core[12u + column];
             }
             vertex.color[0] = ((diffuse >> 16u) & 0xffu) / 255.0f;
             vertex.color[1] = ((diffuse >> 8u) & 0xffu) / 255.0f;
@@ -2645,8 +2671,8 @@ RecompD3dPresenterError submitDraw(RecompD3dPresenter *presenter, const RecompD3
         }
         if (wide.empty() || wide.size() > 65535u) return wide.empty() ? RECOMP_D3D_PRESENTER_OK
             : RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
-        std::fill(constants, constants + 16, 0.0f);
-        constants[0] = constants[5] = constants[10] = constants[15] = 1.0f;
+        std::fill(constants.core, constants.core + 16, 0.0f);
+        constants.core[0] = constants.core[5] = constants.core[10] = constants.core[15] = 1.0f;
         expanded_indices.resize(wide.size());
         for (size_t i = 0u; i < wide.size(); ++i) expanded_indices[i] = static_cast<uint16_t>(i);
         vertices = wide.data();
@@ -2711,11 +2737,9 @@ RecompD3dPresenterError submitDraw(RecompD3dPresenter *presenter, const RecompD3
         openQuery(presenter);
         // openQuery flushed the segment; this draw records into the same target again.
     }
-    float transform[kTransformFloats];
-    buildTransform(constants, transform);
-    const GLuint chosen = chooseProgram(presenter, shader_key, program.program, transform);
+    const GLuint chosen = chooseProgram(presenter, shader_key, program.program, constants.core);
     queueDraw(presenter, chosen, vao, raster, vertices, vertex_bytes, stride, indices, index_count,
-        constants, transform, draw.program_count != 0u, bindings, static_cast<uint8_t>(draw.depth.stencil_ref),
+        constants, bindings, static_cast<uint8_t>(draw.depth.stencil_ref),
         geometry_line ? 0 : -static_cast<GLint>(draw.index_base));
     {
         uint32_t *kinds = presenter->segment.kinds;
@@ -3868,9 +3892,10 @@ RecompD3dPresenterError d3d_backend_draw_coverage(
     target_state.viewport[5] = 1.0f;
     target_state.scale_x = bound.scale_x;
     target_state.scale_y = bound.scale_y;
-    float constants[kRecompD3dDrawConstantFloats];
-    if (!recomp_d3d_draw_constants(geometry, layout, target_state, false, false, constants))
+    static RecompD3dDrawConstants coverage_constants;
+    if (!recomp_d3d_draw_constants(geometry, layout, target_state, false, false, coverage_constants))
         return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
+    const float *constants = coverage_constants.core;
     const auto transform = [&](uint16_t index, float (&clip)[4]) {
         const auto *vertex = static_cast<const uint8_t *>(draw->vertex_bytes) +
             static_cast<size_t>(index - draw->index_base) * draw->vertex_stride;
@@ -3988,15 +4013,29 @@ RecompD3dPresenterError d3d_backend_destroy(RecompD3dPresenter **presenter)
 }
 
 /* PC Settings' quality is not applied live: the Switch picks its scale at boot. */
-void d3d_backend_set_quality(float scale, uint32_t msaa, bool smaa)
+void d3d_backend_set_quality(float scale, uint32_t msaa, bool smaa, float sharpen, bool ao)
 {
-    std::fprintf(stderr, "recomp d3d presenter: quality scale=%.2f msaa=%u smaa=%d applies at the next start\n",
-        scale, msaa, smaa ? 1 : 0);
+    std::fprintf(stderr, "recomp d3d presenter: quality scale=%.2f msaa=%u smaa=%d sharpen=%.2f ao=%d: the Switch"
+        " uses the quick menu (R3) instead\n", scale, msaa, smaa ? 1 : 0, sharpen, ao ? 1 : 0);
 }
 
 bool d3d_backend_quality_live()
 {
     return false;
+}
+
+/* tools/build_game.py's shader warm-up runs on the desktop; the console
+   compiles its GLSL on first use and keeps it in RECOMP_SHADER_CACHE. */
+unsigned d3d_backend_precompile_boot_shaders(const RecompD3dPresenterConfig *config)
+{
+    (void)config;
+    return 0u;
+}
+
+/* PC Settings Display Mode (windowed, fullscreen): the console has one output. */
+void d3d_backend_set_display_mode(unsigned mode)
+{
+    (void)mode;
 }
 
 bool d3d_backend_present_ready(RecompD3dPresenter *)

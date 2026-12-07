@@ -23,7 +23,7 @@
 #include <windows.h>
 #include <SDL3_shadercross/SDL_shadercross.h>
 #else
-#ifndef RECOMP_SHADERC_LINKED
+#if !defined(RECOMP_SHADERC_LINKED) && !defined(RECOMP_SHADER_GLSLANG)
 #include <dlfcn.h>
 #endif
 #endif

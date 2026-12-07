@@ -1881,7 +1881,7 @@ static void prepare_draw_geometry(uint32_t count, uint32_t vertices, uint32_t in
 #ifdef RECOMP_DRAW_INDEX_BASE
     /* Triangles indexing the guest's own buffer keep their indices: the
        presenter draws them with a base vertex instead of a rebased copy. */
-    if (smallest != 0u && sequential == NULL && primitive >= 5u && primitive <= 7u) {
+    if (smallest != 0u && sequential == NULL && draw->primitive_type >= 5u && draw->primitive_type <= 7u) {
         vertices += smallest * stride;
         largest -= smallest;
         draw->index_base = smallest;
