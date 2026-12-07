@@ -2873,17 +2873,19 @@ constexpr int kQuickResolutions = 1 + static_cast<int>(sizeof kQuickHeights / si
 
 /* Dynamic resolution: the main target's heights, lowest first, chosen by the
    GPU's busy time a frame (the segments' timestamps, which leave out the time
-   the GPU waits for the CPU). Every kDynamicWindowMs the time is averaged; a
-   step down when it is over kDynamicDownMs, a step up once the next height is
-   predicted (time times the pixel ratio) to stay under kDynamicUpMs for
-   kDynamicHoldSeconds. The CPU, not the GPU, limits most scenes, so this
+   the GPU waits for the CPU). Every kDynamicWindowMs the time is averaged. A
+   window over kDynamicDownMs steps down at once, straight to the height
+   predicted (time times the pixel ratio) to fit kDynamicUpMs, so a heavy scene
+   keeps 60 fps; a step up waits until the next height is predicted to fit
+   kDynamicUpMs for kDynamicHoldSeconds. The CPU, not the GPU, limits most scenes, so this
    mostly holds 720 and steps down in the heaviest. */
 constexpr uint32_t kDynamicSteps[] = {360u, 432u, 504u, 576u, 648u, 720u};  // doa5u-nx's, 360 the lowest
 constexpr int kDynamicStepCount = static_cast<int>(sizeof kDynamicSteps / sizeof kDynamicSteps[0]);
 constexpr uint32_t kDynamicStart = 576u;
-constexpr double kDynamicWindowMs = 250.0;
-constexpr double kDynamicDownMs = 13.5;
-constexpr double kDynamicUpMs = 11.0;
+constexpr double kDynamicWindowMs = 100.0;
+constexpr double kDynamicDownMs = 12.5;
+constexpr double kDynamicUpMs = 10.5;
+constexpr double kDynamicSettleSeconds = 0.2;  // timestamps lag a few frames behind a change
 constexpr double kDynamicHoldSeconds = 2.0;
 
 struct QuickMenuState {
@@ -2974,9 +2976,10 @@ void stepDynamicResolution(RecompD3dPresenter *presenter)
     presenter->dynamic_window = now;
     const double since_change = std::chrono::duration<double>(now - presenter->dynamic_change).count();
     // Timestamps resolve a few frames late: right after a change they are still the old height's.
-    if (since_change < 0.5) return;
+    if (since_change < kDynamicSettleSeconds) return;
     double &average = presenter->dynamic_average;
-    average = average > 0.0 ? average * 0.7 + busy * 0.3 : busy;
+    // Up slowly (smoothed), down at once: a heavy window sets the average itself.
+    average = average > 0.0 && busy <= kDynamicDownMs ? average * 0.7 + busy * 0.3 : std::max(busy, average);
     const uint32_t current = mainHeight(presenter);
     int step = 0;
     while (step + 1 < kDynamicStepCount && kDynamicSteps[step + 1] <= current) ++step;
@@ -2985,7 +2988,7 @@ void stepDynamicResolution(RecompD3dPresenter *presenter)
         return average * ratio * ratio;
     };
     int next = step;
-    if (average > kDynamicDownMs && step > 0 && since_change >= 1.0) {
+    if (average > kDynamicDownMs && step > 0) {
         next = 0;
         for (int s = step - 1; s >= 0; --s) {
             if (predicted(s) <= kDynamicUpMs) { next = s; break; }

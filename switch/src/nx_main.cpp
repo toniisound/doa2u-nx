@@ -93,8 +93,7 @@ std::string findGameXbe(std::vector<std::string> &rejected)
     std::sort(names.begin(), names.end());
     for (const std::string &name : names) {
         const std::string path = std::string(kDisc) + "/" + name;
-        std::printf("Checking %s...\n", name.c_str());
-        consoleUpdate(nullptr);
+        std::fprintf(stderr, "[nx] checking %s\n", name.c_str());
         const auto parsed = doaxbv::XbeParser().parse(std::filesystem::u8path(path));
         if (parsed.ok() && parsed.metadata.fileSha256 == RECOMP_XBE_SHA256) return name;
         rejected.push_back(name);
@@ -170,6 +169,7 @@ bool seedHddCache()
         const long long size = fileSize(source);
         if (size < 0 || fileSize(target) == size) continue;
         if (!announced) {
+            std::printf("\x1b[2J\x1b[1;1HDOA2 Ultimate Loading\n");
             std::printf("\nFirst boot: copying the files the game installs\n");
             std::printf("to its hard disk (about 700 MB). Only this once.\n");
             announced = true;
@@ -430,6 +430,7 @@ void doa2u_nx_release_console(void)
     std::fprintf(stderr, "[nx] text console released for the renderer\n");
 }
 
+static void drawLoadingScreen(unsigned dots);
 static Thread heartbeat_thread;
 uint64_t doa2u_nx_kernel_calls(void); // boot_trace.cpp
 void doa2u_nx_profile_start(void);     // profile.cpp
@@ -446,12 +447,7 @@ static void heartbeat(void *arg)
             return;
         }
         const double seconds = armTicksToNs(armGetSystemTick() - start) / 1e9;
-        char line[sizeof last_line];
-        std::memcpy(line, last_line, sizeof line);
-        line[sizeof line - 1] = '\0';
-        std::printf("\x1b[6;1HStarting... %5.1f s   kernel calls: %llu\x1b[K\n\x1b[K%.78s\n",
-            seconds, (unsigned long long)doa2u_nx_kernel_calls(), line);
-        consoleUpdate(nullptr);
+        drawLoadingScreen(static_cast<unsigned>(seconds * 2.0));
         mutexUnlock(&console_mutex);
     }
 }
@@ -556,6 +552,18 @@ extern "C" void doa2u_nx_save_quick_menu(const char *resolution, bool show_fps)
     flushLog();
 }
 
+/* The boot screen: the title, centred on the text console (80x45), with
+   dots that move while the game starts. Errors still print below it. */
+static void drawLoadingScreen(unsigned dots)
+{
+    static const char kTitle[] = "DOA2 Ultimate Loading";
+    char text[sizeof kTitle + 3];
+    std::snprintf(text, sizeof text, "%s%.*s", kTitle, static_cast<int>(dots % 4u), "...");
+    const int column = 1 + (80 - static_cast<int>(sizeof kTitle - 1)) / 2;
+    std::printf("\x1b[22;%dH%-*s", column, static_cast<int>(sizeof text - 1), text);
+    consoleUpdate(nullptr);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -566,10 +574,12 @@ int main(int argc, char **argv)
     std::fprintf(stderr, "DOA2U NX %s (Toniisound), based on NoRain211/doa2u-re\n",
         DOA2U_NX_VERSION);
 
-    std::printf("DOA2U NX %s\n\n", DOA2U_NX_VERSION);
+    std::printf("\x1b[2J");
+    drawLoadingScreen(0u);
     std::vector<std::string> rejected;
     const std::string xbe = findGameXbe(rejected);
     if (xbe.empty()) {
+        std::printf("\x1b[2J\x1b[1;1HDOA2U NX %s\n", DOA2U_NX_VERSION);
         std::printf("\nThe game executable was not found in %s/\n\n", kDisc);
         std::printf("Copy there the contents of Dead or Alive Ultimate Disc 2\n");
         std::printf("(USA, Xbox), extracted with extract-xiso.\n");
@@ -624,9 +634,8 @@ int main(int argc, char **argv)
     setenv("RECOMP_SHADER_CACHE", kShaderCache, 1);
     std::fprintf(stderr, "[nx] boot options: widescreen=%d resolution=%s fps=%d\n", widescreen ? 1 : 0,
         resolution.c_str(), show_fps ? 1 : 0);
-    std::printf("DOA2U NX %s\n\nPress R3 in game for the quick menu (resolution, FPS).\n", DOA2U_NX_VERSION);
-    std::printf("Starting...\n");
-    consoleUpdate(nullptr);
+    std::printf("\x1b[2J");
+    drawLoadingScreen(0u);
     mutexInit(&console_mutex);
     if (R_SUCCEEDED(threadCreate(&heartbeat_thread, heartbeat, nullptr, nullptr,
             0x10000, 0x2D, 1))) {
