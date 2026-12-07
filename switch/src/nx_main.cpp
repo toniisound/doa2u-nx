@@ -38,7 +38,7 @@
 #include "xbe_parser.h"
 
 #ifndef DOA2U_NX_VERSION
-#define DOA2U_NX_VERSION "0.3.1"
+#define DOA2U_NX_VERSION "0.7.1"
 #endif
 
 int recomp_runner_main(int argc, char **argv); // runner.cpp main, renamed at compile time

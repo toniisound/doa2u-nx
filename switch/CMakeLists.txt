@@ -22,7 +22,7 @@ endif()
 
 # Follows the doa2u-re release this port is built on (docs/test-release.md).
 # A plain variable, so an older value cached in a build directory cannot hide it.
-set(DOA2U_NX_VERSION "0.3.1")
+set(DOA2U_NX_VERSION "0.7.1")
 set(DOA2U_NX_ICON "" CACHE FILEPATH "Optional 256x256 JPEG icon for the .nro")
 
 set(CMAKE_C_STANDARD 11)
