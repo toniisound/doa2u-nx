@@ -169,7 +169,7 @@ bool seedHddCache()
         const long long size = fileSize(source);
         if (size < 0 || fileSize(target) == size) continue;
         if (!announced) {
-            std::printf("\x1b[2J\x1b[1;1HDOA2 Ultimate Loading\n");
+            std::printf("\x1b[2J\x1b[1;1HDead or Alive 2 Ultimate\nLoading\n");
             std::printf("\nFirst boot: copying the files the game installs\n");
             std::printf("to its hard disk (about 700 MB). Only this once.\n");
             announced = true;
@@ -556,11 +556,12 @@ extern "C" void doa2u_nx_save_quick_menu(const char *resolution, bool show_fps)
    dots that move while the game starts. Errors still print below it. */
 static void drawLoadingScreen(unsigned dots)
 {
-    static const char kTitle[] = "DOA2 Ultimate Loading";
-    char text[sizeof kTitle + 3];
-    std::snprintf(text, sizeof text, "%s%.*s", kTitle, static_cast<int>(dots % 4u), "...");
-    const int column = 1 + (80 - static_cast<int>(sizeof kTitle - 1)) / 2;
-    std::printf("\x1b[22;%dH%-*s", column, static_cast<int>(sizeof text - 1), text);
+    static const char kTitle[] = "Dead or Alive 2 Ultimate";
+    static const char kLoading[] = "Loading";
+    const int title_column = 1 + (80 - static_cast<int>(sizeof kTitle - 1)) / 2;
+    const int loading_column = 1 + (80 - static_cast<int>(sizeof kLoading - 1)) / 2;
+    std::printf("\x1b[21;%dH%s", title_column, kTitle);
+    std::printf("\x1b[23;%dH%s%.*s   ", loading_column, kLoading, static_cast<int>(dots % 4u), "...");
     consoleUpdate(nullptr);
 }
 
