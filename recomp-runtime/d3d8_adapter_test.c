@@ -56,6 +56,14 @@ void recomp_d3d8_state_reset(void) {}
 void recomp_d3d8_state_write_defaults(bool auto_depth) { (void)auto_depth; }
 void recomp_d3d8_render_state_save(RecompD3dRenderStateModel *state) { (void)state; }
 void recomp_d3d8_render_state_restore(const RecompD3dRenderStateModel *state) { (void)state; }
+bool recomp_d3d8_state_read_gamma(uint8_t out[3][256])
+{
+    const uint32_t device = recomp_d3d8_require_device();
+    const uint32_t bank = *recomp_memory_u32(device + 0x240cu);
+    if (bank > 1u) return false;
+    memcpy(out, recomp_memory(device + 0x1e04u + bank * 0x300u, 3u * 256u), 3u * 256u);
+    return true;
+}
 void recomp_d3d8_resource_reset(void) {}
 bool recomp_d3d8_resource_describe(uint32_t resource, RecompD3dTextureDesc *out)
 {
@@ -110,17 +118,20 @@ RecompD3dPresenterError recomp_d3d_presenter_flush(RecompD3dPresenter *presenter
     if (wait && flush_resolves_visibility) visibility_complete = true;
     return RECOMP_D3D_PRESENTER_OK;
 }
+static RecompD3dPresenterError memory_error = RECOMP_D3D_PRESENTER_OK;
+static unsigned invalidate_textures_count;
 RecompD3dPresenterError recomp_d3d_presenter_release_memory(
     RecompD3dPresenter *presenter, uint32_t base, uint32_t size)
 {
     (void)presenter; (void)base; (void)size;
-    return RECOMP_D3D_PRESENTER_OK;
+    return memory_error;
 }
 RecompD3dPresenterError recomp_d3d_presenter_invalidate_textures(
     RecompD3dPresenter *presenter, uint32_t base, uint32_t size)
 {
     (void)presenter; (void)base; (void)size;
-    return RECOMP_D3D_PRESENTER_OK;
+    ++invalidate_textures_count;
+    return memory_error;
 }
 void recomp_d3d_wait_vblank(void) { ++wait_vblank_count; }
 void recomp_d3d_note_block(uint32_t return_address) { (void)return_address; }
@@ -138,6 +149,7 @@ bool recomp_kernel_wait_host(bool (*done)(void *context), void *context)
     host_wait_polled &= done(context);
     return true;
 }
+void recomp_kernel_poll(void) {}
 RecompD3dPresenterError recomp_d3d_presenter_visibility_result(
     RecompD3dPresenter *presenter, uint32_t index, bool *complete, uint32_t *pixels)
 {
@@ -244,7 +256,8 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
 static uint32_t saved_display, freed_display;
 uint32_t recomp_kernel_av_get_saved_data_address(void) { return saved_display; }
 static float widescreen_aspect = 16.0f / 9.0f;
-float recomp_kernel_widescreen_aspect(void) { return widescreen_aspect; }
+static unsigned widescreen_aspect_reads;
+float recomp_kernel_widescreen_aspect(void) { ++widescreen_aspect_reads; return widescreen_aspect; }
 void recomp_kernel_av_set_saved_data_address(uint32_t address) { saved_display = address; }
 uint32_t recomp_kernel_allocate_contiguous(
     uint32_t size, uint32_t highest_address, uint32_t alignment, uint32_t protect)
@@ -347,16 +360,48 @@ static int create(void)
     return call(0x34a470u, arguments, 6u, NULL);
 }
 
-/* Another screen shape fits the 16:9 HUD layer, scissor included; an indexed
-   draw's bounds come from the vertices it uses. */
-static int fit_tests(void)
+/* CreateDevice reads the screen shape along with the game's widescreen flag. */
+static int create_wide(float aspect)
 {
     reset_fixture();
     RecompD3dPresentationParameters wide;
     memcpy(&wide, recomp_memory(PARAMETERS, sizeof wide), sizeof wide);
     wide.flags |= 0x10u;
     memcpy(recomp_memory(PARAMETERS, sizeof wide), &wide, sizeof wide);
-    int passed = create();
+    widescreen_aspect = aspect;
+    return create();
+}
+
+/* A 200-pixel-wide 2D layer in a 720x480 target, from top to bottom, so a fit
+   case differs only in its height band and its stage-0 texture. */
+static RecompD3dPresenterDrawCommand layer_band(float top, float bottom, bool has_texture,
+    bool render_target, float vertices[4][4])
+{
+    const float corners[4][2] = {{100.0f, top}, {300.0f, top}, {100.0f, bottom}, {300.0f, bottom}};
+    const int32_t full[4] = {0, 0, 720, 480};
+    RecompD3dPresenterDrawCommand draw = {0};
+
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        memcpy(vertices[i], corners[i], sizeof corners[i]);
+        vertices[i][3] = 1.0f;
+    }
+    draw.vertex_bytes = vertices;
+    draw.vertex_stride = sizeof *vertices;
+    draw.vertex_count = 4u;
+    draw.target.color.width = 720u;
+    draw.target.color.height = 480u;
+    draw.has_texture = has_texture;
+    draw.texture.render_target = render_target;
+    draw.has_scissor = true;
+    memcpy(draw.scissor, full, sizeof full);
+    return draw;
+}
+
+/* Another screen shape fits the 16:9 HUD layer, scissor included; an indexed
+   draw's bounds come from the vertices it uses. */
+static int fit_tests(void)
+{
+    int passed = create_wide(32.0f / 9.0f);
     /* A 200-wide quad, plus two unused vertices spanning the target. */
     const float vertices[6][4] = {{100.0f, 0.0f, 0.0f, 1.0f}, {300.0f, 0.0f, 0.0f, 1.0f},
         {100.0f, 100.0f, 0.0f, 1.0f}, {300.0f, 100.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f},
@@ -373,20 +418,78 @@ static int fit_tests(void)
     draw.has_scissor = true;
     const int32_t full[4] = {0, 0, 720, 480};
     memcpy(draw.scissor, full, sizeof full);
-    widescreen_aspect = 32.0f / 9.0f;
+    widescreen_aspect_reads = 0u;
     recomp_d3d8_fit_2d_layer(&draw);
     passed &= expect("ultrawide narrows the HUD layer and its scissor about the center",
         draw.layer_scale[0] == 0.5f && draw.layer_scale[1] == 1.0f && draw.scissor[0] == 180 &&
         draw.scissor[1] == 0 && draw.scissor[2] == 540 && draw.scissor[3] == 480);
+    passed &= expect("a draw reuses the shape CreateDevice read", widescreen_aspect_reads == 0u);
+    passed &= create_wide(1.6f);
     memcpy(draw.scissor, full, sizeof full);
-    widescreen_aspect = 1.6f;
     recomp_d3d8_fit_2d_layer(&draw);
     passed &= expect("16:10 shortens the HUD layer and its scissor about the center",
         draw.layer_scale[0] == 1.0f && fabsf(draw.layer_scale[1] - 0.9f) < 1e-5f && draw.scissor[0] == 0 &&
         draw.scissor[1] >= 23 && draw.scissor[1] <= 24 && draw.scissor[2] == 720 &&
         draw.scissor[3] >= 456 && draw.scissor[3] <= 457);
+    /* A 2D layer of one of the game's own render targets covering the whole
+       target height is a screen effect, so it keeps its size; a picture in a
+       panel, an ordinary texture or no texture still fits like the HUD. */
+    float effect_vertices[4][4];
+    passed &= create_wide(32.0f / 9.0f);
+    RecompD3dPresenterDrawCommand effect = layer_band(0.0f, 480.0f, true, true, effect_vertices);
+    recomp_d3d8_fit_2d_layer(&effect);
+    passed &= expect("a full-height render-target effect keeps its size and scissor",
+        effect.layer_scale[0] == 0.0f && effect.layer_scale[1] == 0.0f && effect.scissor[0] == 0 &&
+        effect.scissor[1] == 0 && effect.scissor[2] == 720 && effect.scissor[3] == 480);
+    effect = layer_band(0.5f, 479.5f, true, true, effect_vertices);
+    recomp_d3d8_fit_2d_layer(&effect);
+    passed &= expect("half-pixel edges still cover the whole height",
+        effect.layer_scale[0] == 0.0f && effect.layer_scale[1] == 0.0f && effect.scissor[2] == 720);
+    /* The stage haze composites its 360x240 target over -0.5..718.5 x
+       -0.5..478.5, 1.5 pixels short of the edges; each check allows that. */
+    effect = layer_band(-0.5f, 478.5f, true, true, effect_vertices);
+    recomp_d3d8_fit_2d_layer(&effect);
+    passed &= expect("a render-target effect 1.5 pixels short of the bottom keeps its size",
+        effect.layer_scale[0] == 0.0f && effect.layer_scale[1] == 0.0f && effect.scissor[2] == 720);
+    effect = layer_band(100.0f, 300.0f, false, false, effect_vertices);
+    effect_vertices[0][0] = effect_vertices[2][0] = -0.5f;
+    effect_vertices[1][0] = effect_vertices[3][0] = 718.5f;
+    recomp_d3d8_fit_2d_layer(&effect);
+    passed &= expect("a quad 1.5 pixels short of the right edge spans the width",
+        effect.layer_scale[0] == 0.0f && effect.layer_scale[1] == 0.0f && effect.scissor[0] == 0 &&
+        effect.scissor[2] == 720);
+    effect = layer_band(100.0f, 480.0f, true, true, effect_vertices);
+    recomp_d3d8_fit_2d_layer(&effect);
+    passed &= expect("a render-target picture short at the top fits",
+        effect.layer_scale[0] == 0.5f && effect.layer_scale[1] == 1.0f && effect.scissor[0] == 180 &&
+        effect.scissor[2] == 540);
+    effect = layer_band(100.0f, 300.0f, true, true, effect_vertices);
+    recomp_d3d8_fit_2d_layer(&effect);
+    passed &= expect("a shorter render-target picture fits",
+        effect.layer_scale[0] == 0.5f && effect.scissor[0] == 180 && effect.scissor[2] == 540);
+    effect = layer_band(0.0f, 480.0f, true, false, effect_vertices);
+    recomp_d3d8_fit_2d_layer(&effect);
+    passed &= expect("a full-height draw of an ordinary texture fits",
+        effect.layer_scale[0] == 0.5f && effect.scissor[0] == 180 && effect.scissor[2] == 540);
+    effect = layer_band(0.0f, 480.0f, false, false, effect_vertices);
+    recomp_d3d8_fit_2d_layer(&effect);
+    passed &= expect("a full-height draw with no texture fits",
+        effect.layer_scale[0] == 0.5f && effect.scissor[0] == 180 && effect.scissor[2] == 540);
+    effect = layer_band(0.0f, 480.0f, true, true, effect_vertices);
+    effect.target.offscreen = true;
+    recomp_d3d8_fit_2d_layer(&effect);
+    passed &= expect("an offscreen render-target draw stays as it is",
+        effect.layer_scale[0] == 0.0f && effect.scissor[2] == 720);
+    /* 16:10 letterboxes the HUD layer, but a screen effect still fills it. */
+    passed &= create_wide(1.6f);
+    effect = layer_band(0.0f, 480.0f, true, true, effect_vertices);
+    recomp_d3d8_fit_2d_layer(&effect);
+    passed &= expect("a full-height render-target effect keeps its height at 16:10",
+        effect.layer_scale[0] == 0.0f && effect.layer_scale[1] == 0.0f && effect.scissor[1] == 0 &&
+        effect.scissor[3] == 480);
     /* A 3D view in a menu panel moves with the panel and keeps its size. */
     RecompD3dPresenterDrawCommand view = {0};
+    RecompD3dVertexProgram program = {0};
     view.target.color.width = 720u;
     view.target.color.height = 480u;
     const float panel[6] = {100.0f, 0.0f, 200.0f, 100.0f, 0.0f, 1.0f};
@@ -395,20 +498,86 @@ static int fit_tests(void)
     const int32_t panel_clip[4] = {100, 0, 300, 100};
     memcpy(view.scissor, panel_clip, sizeof panel_clip);
     view.program_count = 1u;
-    view.program_constants[58][0] = 100.0f;
-    view.program_constants[59][0] = 200.0f;
-    widescreen_aspect = 32.0f / 9.0f;
-    recomp_d3d8_fit_3d_viewport(&view);
+    view.program = &program;
+    program.constants[58][0] = 100.0f;
+    program.constants[59][0] = 200.0f;
+    passed &= create_wide(32.0f / 9.0f);
+    recomp_d3d8_fit_3d_viewport(&view, &program);
     passed &= expect("ultrawide moves a 3D panel view toward the center with its scissor",
         view.viewport[0] == 180.0f && view.viewport[2] == 200.0f && view.viewport[1] == 0.0f &&
         view.viewport[3] == 100.0f && view.scissor[0] == 230 &&
-        view.scissor[2] == 330 && view.program_constants[59][0] == 280.0f);
+        view.scissor[2] == 330 && program.constants[59][0] == 280.0f);
     view.viewport[0] = 0.0f;
     view.viewport[2] = 720.0f;
-    recomp_d3d8_fit_3d_viewport(&view);
+    recomp_d3d8_fit_3d_viewport(&view, &program);
     passed &= expect("a full-width 3D view stays", view.viewport[0] == 0.0f && view.viewport[2] == 720.0f &&
         view.viewport[1] == 0.0f && view.viewport[3] == 100.0f);
     widescreen_aspect = 16.0f / 9.0f;
+    return passed;
+}
+
+static int state_save_restore_tests(void)
+{
+    int passed = create_wide(16.0f / 9.0f);
+    const size_t size = recomp_d3d8_state_size();
+    unsigned char *a = malloc(size), *b = malloc(size);
+    passed &= expect("save/restore buffers allocated", a != NULL && b != NULL);
+    if (a != NULL && b != NULL) {
+        /* Reused dirty buffers must produce byte-identical snapshots (SyncTest). */
+        memset(a, 0xaa, size);
+        memset(b, 0x55, size);
+        recomp_d3d8_state_save(a);
+        recomp_d3d8_state_save(b);
+        passed &= expect("state_save zeroes stale header and padding bytes deterministically",
+            recomp_d3d8_state_equal(a, b, size));
+        /* Restore must not nuke cached GPU textures and only submits gamma on change. */
+        const unsigned invalidations_before = invalidate_textures_count;
+        uint32_t submits_before = submit_count;
+        recomp_d3d8_state_restore(a);
+        passed &= expect("restore does not invalidate cached GPU textures",
+            invalidate_textures_count == invalidations_before);
+        passed &= expect("first restore submits initial gamma when none was submitted yet",
+            submit_count == submits_before + 1u &&
+            submitted.type == RECOMP_D3D_PRESENTER_COMMAND_GAMMA);
+        submits_before = submit_count;
+        recomp_d3d8_state_restore(a);
+        passed &= expect("repeated restore with identical gamma skips gamma submit",
+            submit_count == submits_before &&
+            invalidate_textures_count == invalidations_before);
+        /* Submit a different gamma ramp, then restore the earlier snapshot. */
+        RecompD3dPresenterCommand gamma = {.type = RECOMP_D3D_PRESENTER_COMMAND_GAMMA};
+        memset(gamma.data.gamma, 0x7fu, sizeof gamma.data.gamma);
+        recomp_d3d8_submit(&gamma);
+        submits_before = submit_count;
+        recomp_d3d8_state_restore(a);
+        passed &= expect("restore after gamma change submits restored gamma",
+            submit_count == submits_before + 1u &&
+            submitted.type == RECOMP_D3D_PRESENTER_COMMAND_GAMMA &&
+            submitted.data.gamma[0][0] == 0u && submitted.data.gamma[0][255] == 255u);
+        submits_before = submit_count;
+        recomp_d3d8_state_restore(a);
+        passed &= expect("subsequent restore with matching gamma skips gamma submit",
+            submit_count == submits_before);
+        /* Restoring a snapshot taken before device creation (has_gamma == false)
+           resets host gamma back to an identity ramp. */
+        RecompD3dPresenterCommand tinted = {.type = RECOMP_D3D_PRESENTER_COMMAND_GAMMA};
+        memset(tinted.data.gamma, 0x40u, sizeof tinted.data.gamma);
+        recomp_d3d8_submit(&tinted);
+        unsigned char *no_gamma = calloc(1u, size);
+        passed &= expect("no_gamma buffer allocated", no_gamma != NULL);
+        if (no_gamma != NULL) {
+            submits_before = submit_count;
+            recomp_d3d8_state_restore(no_gamma);
+            passed &= expect("restore without gamma submits identity ramp",
+                submit_count == submits_before + 1u &&
+                submitted.type == RECOMP_D3D_PRESENTER_COMMAND_GAMMA &&
+                submitted.data.gamma[0][0] == 0u && submitted.data.gamma[0][128] == 128u &&
+                submitted.data.gamma[0][255] == 255u);
+            free(no_gamma);
+        }
+    }
+    free(a);
+    free(b);
     return passed;
 }
 
@@ -436,6 +605,116 @@ static int coverage_tests(void)
     return passed;
 }
 
+/* The constant vertex programs Device creation copies for the presenter's boot
+   precompile: one header word (count << 16 | 0x2078), then count instructions
+   whose word 3 carries the end bit on the last one only. */
+static void write_boot_program(uint32_t address, uint32_t count)
+{
+    *recomp_memory_u32(address) = (count << 16u) | 0x2078u;
+    uint32_t *tokens = recomp_memory_u32(address + 4u);
+    for (uint32_t i = 0u; i < count; ++i) {
+        tokens[i * 4u] = 0u;
+        tokens[i * 4u + 1u] = 0x00010000u + i;
+        tokens[i * 4u + 2u] = 0x00020000u + i;
+        tokens[i * 4u + 3u] = 0xfff00000u | (i * 4u) | (i + 1u == count ? 1u : 0u);
+    }
+}
+
+static bool contains(const unsigned char *bytes, size_t size, const void *needle, size_t length)
+{
+    for (size_t at = 0u; at + length <= size; ++at)
+        if (memcmp(bytes + at, needle, length) == 0) return true;
+    return false;
+}
+
+static int boot_program_tests(void)
+{
+    /* The table the adapter reads, and what it tells the presenter. */
+    const struct { uint32_t address, count, fvf; bool depth_bias; } table[] = {
+        {0x73df80u, 17u, 0x112u, false},
+        {0x7add80u, 26u, 0x142u, true},
+        {0x7ae238u, 8u, 0x142u, false},
+        {0x7af0f0u, 30u, 0x112u, false},
+        {0x7af4e0u, 14u, 0x012u, true},
+        {0x7afb48u, 28u, 0x442u, true},
+    };
+    const uint32_t programs = sizeof table / sizeof table[0];
+    int passed = 1;
+
+    reset_fixture();
+    for (uint32_t i = 0u; i < programs; ++i) write_boot_program(table[i].address, table[i].count);
+    passed &= create();
+    passed &= expect("the six vertex programs reach the presenter",
+        created_config.program_count == programs);
+    for (uint32_t i = 0u; i < programs && created_config.program_count == programs; ++i) {
+        const RecompD3dBootProgram *program = &created_config.programs[i];
+        passed &= expect("a boot program keeps its FVF, count and bias",
+            program->fvf == table[i].fvf && program->count == table[i].count &&
+            program->depth_bias == table[i].depth_bias);
+        passed &= expect("a boot program's tokens are copied",
+            memcmp(program->tokens, recomp_memory(table[i].address + 4u, table[i].count * 16u),
+                table[i].count * 16u) == 0);
+    }
+    /* Rollback saves this state every frame: the programs stay out of it. */
+    unsigned char *state = malloc(recomp_d3d8_state_size());
+    passed &= expect("boot program snapshot allocated", state != NULL);
+    if (state != NULL) {
+        recomp_d3d8_state_save(state);
+        passed &= expect("the saved device state holds no boot program",
+            !contains(state, recomp_d3d8_state_size(), recomp_memory(table[0].address + 4u, table[0].count * 16u),
+                table[0].count * 16u) &&
+            !contains(state, recomp_d3d8_state_size(), &created_config.programs, sizeof created_config.programs));
+        free(state);
+    }
+
+    reset_fixture();
+    for (uint32_t i = 0u; i < programs; ++i) write_boot_program(table[i].address, table[i].count);
+    *recomp_memory_u32(0x7ae238u) = (8u << 16u) | 0x2079u;
+    passed &= create();
+    passed &= expect("a block with a wrong tag is skipped",
+        created_config.program_count == programs - 1u && created_config.programs[2].count == 30u);
+
+    reset_fixture();
+    for (uint32_t i = 0u; i < programs; ++i) write_boot_program(table[i].address, table[i].count);
+    recomp_memory_u32(0x73df80u + 4u + 16u * 16u)[3] &= ~1u;
+    passed &= create();
+    passed &= expect("a block without its end bit is skipped",
+        created_config.program_count == programs - 1u && created_config.programs[0].count == 26u);
+    reset_fixture();
+    return passed;
+}
+
+// A window closed while the guest releases or rewrites texture memory is a normal exit.
+static int closed_window_tests(void)
+{
+    static void (*const calls[2])(uint32_t, uint32_t) = {recomp_d3d8_release_memory, recomp_d3d8_invalidate_textures};
+    int passed = 1;
+    memory_error = RECOMP_D3D_PRESENTER_CLOSED;
+    for (unsigned i = 0u; i < 2u; ++i) {
+        stop_armed = true;
+        if (setjmp(stop_environment) == 0) {
+            calls[i](0x1000u, 0x100u);
+            passed &= expect("a closed window stops the run", false);
+        } else {
+            passed &= expect("a closed window exits normally",
+                stop_code == 0 && strcmp(stop_reason, "host-window-closed") == 0);
+        }
+        stop_armed = false;
+    }
+    memory_error = RECOMP_D3D_PRESENTER_HOST_FAILURE;
+    stop_armed = true;
+    if (setjmp(stop_environment) == 0) {
+        recomp_d3d8_invalidate_textures(0x1000u, 0x100u);
+        passed &= expect("a failed invalidation stops the run", false);
+    } else {
+        passed &= expect("a failed invalidation still fails loud", stop_code == 2 &&
+            strncmp(stop_reason, "d3d8:invalidate-textures:", strlen("d3d8:invalidate-textures:")) == 0);
+    }
+    stop_armed = false;
+    memory_error = RECOMP_D3D_PRESENTER_OK;
+    return passed;
+}
+
 int main(void)
 {
     uint32_t arguments[6] = {0};
@@ -459,6 +738,7 @@ int main(void)
     stop_armed = false;
     passed &= expect("push-buffer stop names its caller",
         strcmp(stop_reason, "d3d8:push-buffer-unbound:ret=00346793") == 0);
+    passed &= boot_program_tests();
     reset_fixture();
     create_error = RECOMP_D3D_PRESENTER_OUT_OF_MEMORY;
     passed &= create();
@@ -502,6 +782,7 @@ int main(void)
         created_config.width == 720u && created_config.height == 480u &&
         created_config.color_format == RECOMP_D3D_PRESENTER_COLOR_FORMAT_BGRA8_UNORM &&
         created_config.depth_format == RECOMP_D3D_PRESENTER_DEPTH_FORMAT_D24S8 &&
+        created_config.program_count == 0u &&
         create_count == 1u && submit_count == 1u && vblank_reset_count == 1u &&
         submitted.type == RECOMP_D3D_PRESENTER_COMMAND_CLEAR &&
         !submitted.data.clear.clear_color && submitted.data.clear.clear_depth &&
@@ -943,6 +1224,24 @@ int main(void)
             dispatched == 0x276b50u && dispatched_context == 0x33u);
         free(callback_state);
     }
+    /* After a Swap the first on-screen draw clears the displayed flag the saved
+       state carries, so a repeated run-ahead frame builds it; later ones skip. */
+    void *skip_state = malloc(recomp_d3d8_state_size());
+    passed &= expect("skip snapshot allocated", skip_state != NULL);
+    if (skip_state != NULL) {
+        recomp_d3d8_state_save(skip_state);
+        recomp_d3d8_set_gpu_work_suppressed(true);
+        const bool skip_after_swap = recomp_d3d8_draw_skippable(false);
+        const bool skip_offscreen = recomp_d3d8_draw_skippable(true);
+        RecompD3dPresenterCommand screen_draw = {.type = RECOMP_D3D_PRESENTER_COMMAND_DRAW};
+        recomp_d3d8_submit(&screen_draw);
+        const bool skip_after_draw = recomp_d3d8_draw_skippable(false);
+        recomp_d3d8_set_gpu_work_suppressed(false);
+        passed &= expect("a run-ahead draw skips only once the saved state cannot change",
+            !skip_after_swap && skip_offscreen && skip_after_draw && !recomp_d3d8_draw_skippable(true));
+        recomp_d3d8_state_restore(skip_state);
+        free(skip_state);
+    }
     arguments[0] = 2u;
     passed &= call(0x349e10u, arguments, 3u, "d3d8:insert-callback:2");
     arguments[0] = 0x11u; arguments[1] = OUTPUT; arguments[2] = 0u;
@@ -971,6 +1270,8 @@ int main(void)
         unsigned char *visibility_state = malloc(recomp_d3d8_state_size());
         passed &= expect("visibility snapshot allocated", visibility_state != NULL);
         if (visibility_state != NULL) {
+            /* Like SyncTest's blocks, start with padding no save writes. */
+            memset(visibility_state, 0, recomp_d3d8_state_size());
             passed &= call(0x3457c0u, arguments, 0u, NULL);
             passed &= call(0x345860u, arguments, 1u, NULL);
             visibility_complete = false;
@@ -999,12 +1300,37 @@ int main(void)
             passed &= expect("live visibility value advances",
                 recomp_runtime.registers.eax == 0u && *recomp_memory_u32(OUTPUT) == 608u);
             recomp_d3d8_state_restore(visibility_state);
+            /* The packed visibility arrays leave the rest of the block stale. */
+            unsigned char *again = malloc(recomp_d3d8_state_size());
+            passed &= expect("visibility state copy buffer allocated", again != NULL);
+            if (again != NULL) {
+                memset(again, 0xaa, recomp_d3d8_state_size());
+                recomp_d3d8_state_save(again);
+                passed &= expect("restored state saves back equal",
+                    recomp_d3d8_state_equal(visibility_state, again, recomp_d3d8_state_size()));
+                free(again);
+            }
             visibility_queried = 0u;
             *recomp_memory_u32(OUTPUT) = EAX_SENTINEL;
             passed &= call(0x344450u, arguments, 3u, NULL);
             passed &= expect("restored visibility result is cached",
                 recomp_runtime.registers.eax == 0u && *recomp_memory_u32(OUTPUT) == 606u &&
                 visibility_queried == 0u);
+            /* A netplay session's save leaves a pending result to the polls. */
+            passed &= call(0x3457c0u, arguments, 0u, NULL);
+            passed &= call(0x345860u, arguments, 1u, NULL);
+            visibility_complete = false;
+            const unsigned waits = flush_count;
+            recomp_d3d8_set_save_waits_for_visibility(false);
+            recomp_d3d8_state_save(visibility_state);
+            recomp_d3d8_set_save_waits_for_visibility(true);
+            passed &= expect("a session save does not wait for the GPU", flush_count == waits);
+            visibility_complete = true;
+            visibility_pixels = 305u;
+            *recomp_memory_u32(OUTPUT) = EAX_SENTINEL;
+            passed &= call(0x344450u, arguments, 3u, NULL);
+            passed &= expect("the next poll takes the result",
+                recomp_runtime.registers.eax == 0u && *recomp_memory_u32(OUTPUT) == 610u);
             free(visibility_state);
         }
         flush_count = saved_flush_count;
@@ -1075,9 +1401,12 @@ int main(void)
     const uint32_t partial[5] = {COLOR_HEADER, RECT_SOURCE, 1u, SNAPSHOT, 0u};
     passed &= call(0x344aa0u, partial, 5u, "d3d8:copy-rects-unbound");
     passed &= coverage_tests();
+    passed &= closed_window_tests();
     passed &= fit_tests();
+    passed &= state_save_restore_tests();
     recomp_d3d8_shutdown();
-    passed &= expect("shutdown destroys presenter once", destroy_count == 1u);
+    passed &= expect("shutdown destroys presenter once and resets aspect",
+        destroy_count == 1u && recomp_d3d8_content_aspect() == 0.0f);
     recomp_d3d8_shutdown();
     passed &= expect("repeated shutdown is safe", destroy_count == 1u);
     return passed ? 0 : 1;

@@ -3,6 +3,10 @@
 
 #include "runtime.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Shared calling-convention helpers for kernel import adapters.
  *
  * A kernel adapter is entered with the guest stack exactly as the CALL left
@@ -37,10 +41,14 @@ static inline void kernel_return_caller_cleanup(uint32_t result)
     recomp_runtime.registers.eax = result;
 }
 
-/* Calls back into guest code with stdcall arguments. ESP is restored
-   afterwards rather than trusted, because a generated callee that mismanages
-   its own cleanup would otherwise corrupt the caller silently. */
-static inline void kernel_call_guest(
+/* Calls back into guest code with stdcall arguments, pushing return_address
+   where the CALL's would be. ESP is restored afterwards rather than trusted,
+   because a generated callee that mismanages its own cleanup would otherwise
+   corrupt the caller silently. A replacement of game code passes the original
+   CALL's return address: the word stays below ESP, and game code reads such
+   leftover stack back into guest RAM that netplay peers compare. */
+static inline void kernel_call_guest_at(
+    uint32_t return_address,
     uint32_t guest_address,
     const uint32_t *arguments,
     unsigned count)
@@ -52,10 +60,19 @@ static inline void kernel_call_guest(
         *recomp_memory_u32(recomp_runtime.registers.esp) = arguments[i - 1u];
     }
     recomp_runtime.registers.esp -= 4u;
-    *recomp_memory_u32(recomp_runtime.registers.esp) = 0u;
+    *recomp_memory_u32(recomp_runtime.registers.esp) = return_address;
     recomp_dispatch_indirect_site(
         guest_address, saved_esp, __FILE__, __LINE__);
     recomp_runtime.registers.esp = saved_esp;
+}
+
+/* kernel_call_guest_at for adapters, whose callers never read the word. */
+static inline void kernel_call_guest(
+    uint32_t guest_address,
+    const uint32_t *arguments,
+    unsigned count)
+{
+    kernel_call_guest_at(0u, guest_address, arguments, count);
 }
 
 /* Calls a lifted function directly, past the manual hooks, with cdecl
@@ -117,6 +134,8 @@ void recomp_kernel_thread_times(char *out, size_t size);
 size_t recomp_kernel_thread_state_size(void);
 void recomp_kernel_thread_state_save(void *state);
 void recomp_kernel_thread_state_restore(const void *state);
+/* The snapshot packs the used slots; the equal functions skip the stale rest. */
+bool recomp_kernel_thread_state_equal(const void *left, const void *right, size_t size);
 /* False when the frame boundary runs on another guest thread, or a thread's
    native fiber changed since the save. */
 bool recomp_kernel_thread_state_restorable(const void *state);
@@ -129,6 +148,7 @@ bool recomp_kernel_thread_fiber_state_restorable(const void *state);
 size_t recomp_kernel_file_state_size(void);
 void recomp_kernel_file_state_save(void *state);
 void recomp_kernel_file_state_restore(const void *state);
+bool recomp_kernel_file_state_equal(const void *left, const void *right, size_t size);
 /* True once after a restore found a saved handle the host had closed since. */
 bool recomp_kernel_file_state_lost(void);
 /* False when a saved handle has been closed since, so a restore would lose it. */
@@ -147,6 +167,7 @@ void recomp_kernel_video_reset(void);
 size_t recomp_kernel_memory_state_size(void);
 void recomp_kernel_memory_state_save(void *state);
 void recomp_kernel_memory_state_restore(const void *state);
+bool recomp_kernel_memory_state_equal(const void *left, const void *right, size_t size);
 /* Guest stacks owned by live kernel threads; stack contents are scratch. */
 typedef struct RecompGuestStackRange {
     uint32_t base;
@@ -270,5 +291,9 @@ void recomp_kernel_drain_dpcs(void);
 void recomp_kernel_poll(void);
 /* Signal expired timers and queue their DPCs; returns the number queued. */
 unsigned recomp_kernel_expire_timers(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

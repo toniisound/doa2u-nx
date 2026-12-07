@@ -22,11 +22,34 @@ typedef enum RecompD3dPresenterDepthFormat {
     RECOMP_D3D_PRESENTER_DEPTH_FORMAT_D24S8,
 } RecompD3dPresenterDepthFormat;
 
+/* The device's vertex program limit. */
+#define RECOMP_D3D_BOOT_PROGRAM_TOKENS 136u
+/* The programs the D3D8 device creates: excluded from the boot list when a
+   run finds more. A presenter builds at most this many. */
+#define RECOMP_D3D_BOOT_PROGRAMS 6u
+
+/* One guest vertex program a presenter can build before its first draw: the
+   D3D8 adapter copies it out of the executable at device creation. */
+typedef struct RecompD3dBootProgram {
+    /* The FVF the adapter derives from the program's declaration. */
+    uint32_t fvf;
+    /* NV2A instructions the block holds. */
+    uint32_t count;
+    /* The program's draws use the scaled receiver depth bias on a scaled target. */
+    bool depth_bias;
+    uint32_t tokens[RECOMP_D3D_BOOT_PROGRAM_TOKENS][4];
+} RecompD3dBootProgram;
+
 typedef struct RecompD3dPresenterConfig {
     uint32_t width;
     uint32_t height;
     RecompD3dPresenterColorFormat color_format;
     RecompD3dPresenterDepthFormat depth_format;
+    /* Vertex programs whose draw shaders the boot precompile builds. The
+       presenter copies them at creation; they stay out of the device state
+       that rollback saves every frame. */
+    const RecompD3dBootProgram *programs;
+    uint32_t program_count;
 } RecompD3dPresenterConfig;
 
 typedef enum RecompD3dPresenterCommandType {
@@ -64,12 +87,29 @@ typedef struct RecompD3dPresenterClearCommand {
     RecompD3dPresenterTarget target;
 } RecompD3dPresenterClearCommand;
 
+/* PRESENT fields the interpolation runner (d3d_interp_runner.h) fills on each
+   replayed sub-frame; the guest leaves them zero. */
+typedef struct RecompD3dPresentPacing {
+    /* True on intermediate interpolated sub-frames (alpha < 1): skips
+       front-buffer feedback copy and live pipeline/display reconfigurations. */
+    bool intermediate;
+    /* Present rate for this sub-frame (0 = 60). Adaptive interpolation steps
+       it down (e.g. 180 or 120 under a 240 fps target) so VRR spaces presents evenly. */
+    uint32_t pace_fps;
+    /* Optional steady_clock target time in nanoseconds for this sub-frame's
+       VRR/MAILBOX pace sleep (0 = advance the backend's relative pace_fps grid).
+       Adaptive interpolation sets it to anchor sub-frames to the 60 Hz guest
+       tick so a heavier first pass does not push the final pass past 16.67 ms. */
+    int64_t pace_deadline_ns;
+} RecompD3dPresentPacing;
+
 typedef struct RecompD3dPresenterPresentCommand {
     uint32_t effective_flags;
     uint32_t swap_counter;
     /* Width over height the game drew its frame for: 4:3 or the widescreen
        shape; a netplay session may differ from the window. 0 is the window's. */
     float aspect;
+    RecompD3dPresentPacing pacing;
 } RecompD3dPresenterPresentCommand;
 
 /* Fixed-function vertex lighting: directional and point lights. DOA3 also
@@ -100,15 +140,19 @@ typedef struct RecompD3dDirectionalLighting {
     float stage[4];
 } RecompD3dDirectionalLighting;
 
-typedef enum RecompD3dCullMode {
-    RECOMP_D3D_CULL_NONE,
-    RECOMP_D3D_CULL_CLOCKWISE,
-    RECOMP_D3D_CULL_COUNTER_CLOCKWISE,
-} RecompD3dCullMode;
+typedef struct RecompD3dVertexProgram {
+    uint32_t tokens[RECOMP_D3D_BOOT_PROGRAM_TOKENS][4];
+    float constants[192][4];
+} RecompD3dVertexProgram;
 
 /* One indexed draw. Buffer contents stay in guest memory: the adapter passes
    host pointers and byte counts it has already bounds-checked, so the
    presenter never decodes guest addresses itself. */
+typedef struct RecompD3dInterpSource {
+    uint32_t vertex_address;
+    uint32_t index_address;
+} RecompD3dInterpSource;
+
 typedef struct RecompD3dPresenterDrawCommand {
     RecompD3dCullMode cull_mode;
     /* D24 depth-buffer units and slope factor, resolved by the adapter. */
@@ -130,16 +174,24 @@ typedef struct RecompD3dPresenterDrawCommand {
     uint32_t fvf;
     /* Bounded API-level vertex program; zero count selects fixed function. */
     uint32_t program_count;
-    uint32_t program[136][4];
-    float program_constants[192][4];
+    /* Non-null when program_count > 0; points to host-readable tokens and
+       constants valid for the duration of the submit. */
+    const RecompD3dVertexProgram *program;
     bool program_alpha_mask;
     float program_mask_lod_bias;
-    /* Capture copies all but enabled/normalize/stage_mode/count/stage only when enabled. */
+    /* Fixed-function capture always copies enabled/normalize/stage_mode/count
+       and stage; normal_transforms through view are copied only when enabled. */
     RecompD3dDirectionalLighting directional;
     const void *vertex_bytes;
     const void *index_bytes;
     /* World-view-projection rows, already composed by the adapter. */
     float transform[16];
+    /* The guest projection these were composed with, for ambient occlusion's
+       view-space reconstruction; zeros when the draw carries none. */
+    float projection[16];
+    /* View times projection of a fixed-function draw, the camera that motion
+       vectors reproject with (d3d_motion.h); zeros for other draws. */
+    float view_projection[16];
     /* Guest viewport for transformed draws: X, Y, width, height in target
        pixels, then MinZ, MaxZ. Zero width keeps the whole target. */
     float viewport[6];
@@ -193,7 +245,10 @@ typedef struct RecompD3dPresenterDrawCommand {
     bool has_texture;
     /* Guest D3DTADDRESS U/V/W for the texture's stage; 0 (unknown) wraps. */
     uint32_t address_u, address_v, address_w;
-    /* Stage-0 mip selection; zero initialization keeps linear mips and no bias. */
+    /* Stage-0 filter selection; zero initialization keeps linear min/mag and
+       mips, with no bias. D3DTEXF_POINT is the only non-linear filter here;
+       anisotropic min/mag requests remain guarded and stop the runner. */
+    bool point_min_filter, point_mag_filter;
     bool point_mip_filter;
     float mip_lod_bias;
     /* Stage-0 D3DTSS_ALPHAKILL: discard fragments whose texel alpha is zero. */
@@ -217,7 +272,8 @@ typedef struct RecompD3dPresenterDrawCommand {
     /* Water variant (FUN_0026bd20): texture is t1 at oT1.xy + M1 n and
        reflection_texture t3 at oT3.xy + M3 n; bump_matrices hold stages 1
        and 3. s = saturate(dot(2 oD0 - 1, 2 t3 - 1))^8, r0 = clamp(s + oD1 t1.a
-       - 1) then clamp(r0 + t3.a t1), alpha t3.a oD0.a, with the same fog. */
+       - 1) then clamp(max(r0, 0) + t3.a t1), since combiner 5 reads r0
+       unsigned, alpha t3.a oD0.a, with the same fog. */
     bool bump_water;
     float bump_matrices[2][4];
     float bump_fog[3];
@@ -314,6 +370,16 @@ typedef struct RecompD3dPresenterDrawCommand {
     float reflection_stage2_mip_lod_bias;
     float reflection_stage2_transform[16];
     RecompD3dPresenterTarget target;
+    /* Guest vertex and index buffer addresses, which with the draw metadata
+       identify a draw across frames for presenter interpolation (d3d_interp.h).
+       Zero when the draw has no guest source (synthetic tests). */
+    RecompD3dInterpSource interp_source;
+    /* Uncomposed fixed-function transforms (d3d_interp.h): interp_view is VIEW,
+       interp_world[0] is WORLD and [1..blend_weight_count] are vertex-blend
+       world matrices. Copied by D3dCapturePacket only when has_interp_transforms. */
+    bool has_interp_transforms;
+    float interp_view[16];
+    float interp_world[4][16];
 } RecompD3dPresenterDrawCommand;
 
 typedef struct RecompD3dPresenterCommand {
@@ -344,8 +410,9 @@ typedef enum RecompD3dPresenterError {
 
 /* Lifecycle calls and submissions occur on one owning thread. Create requires
    a null output handle, and destroy releases all adapter state and nulls the
-   handle. The D3D11 build copies each submit and renders it on a worker thread
-   at the next PRESENT. A failed draw is counted as a decline, as in the
+   handle. On Windows, both the D3D11 and SDL_GPU builds copy each submit and
+   render it on a worker thread at the next PRESENT (macOS and Linux run inline
+   on the owning thread). A failed draw is counted as a decline, as in the
    synchronous path; other errors surface on a later call or on destroy. */
 #ifdef __cplusplus
 extern "C" {
@@ -388,21 +455,44 @@ RecompD3dPresenterError recomp_d3d_presenter_release_memory(
 RecompD3dPresenterError recomp_d3d_presenter_invalidate_textures(
     RecompD3dPresenter *presenter, uint32_t base, uint32_t size);
 
-/* Process-wide host pacing toggle. When enabled, presents use
-   DXGI_PRESENT_DO_NOT_WAIT instead of vsync so the guest frame loop runs at
-   CPU speed. The guest does not depend on wall-clock time (kernel waits are
-   already immediate), so this only removes unintended host pacing; it does
-   not force guest state. Intended for the full-program runner; the default
-   (vsync) remains for windowed tests. */
+/* Process-wide host pacing toggle for tests and unpaced benchmarks (off by
+   default; the game paces itself to 60 Hz, and VRR overrides this toggle).
+   When enabled, presents skip vsync (DXGI_PRESENT_DO_NOT_WAIT on D3D11,
+   MAILBOX when available on SDL_GPU) so submissions run unpaced by the
+   display without forcing guest state. */
 void recomp_d3d_presenter_set_immediate_present(bool enabled);
 
 /* PC Settings: asks for a new resolution scale (1-8, as RECOMP_D3D_SCALE),
-   MSAA sample count and SMAA while the game runs. The renderer applies them
-   after its next presented frame, keeping what targets show, when
+   MSAA sample count, SMAA, CAS sharpness (0-1, as RECOMP_D3D_SHARPEN) and
+   ambient occlusion (as RECOMP_D3D_AO) while the game runs. The renderer
+   applies them after its next presented frame, keeping what targets show, when
    recomp_d3d_presenter_quality_live says it can; otherwise at the next start. */
-void recomp_d3d_presenter_set_quality(float scale, uint32_t msaa, bool smaa);
+void recomp_d3d_presenter_set_quality(float scale, uint32_t msaa, bool smaa, float sharpen, bool ao);
 /* Whether this renderer applies recomp_d3d_presenter_set_quality live. */
 bool recomp_d3d_presenter_quality_live(void);
+
+/* PC Settings: asks for the display mode (as RECOMP_PC_DISPLAY_MODE): 0 is a
+   window, 1 borderless over the window's monitor, 2 exclusive fullscreen at
+   that monitor's mode; any other value is borderless. Callable from the game
+   thread at any time. A request made before the window exists is kept and
+   applied when it is made; one made while the game runs is applied after the
+   next presented frame. Until it is first called, the window keeps its own
+   startup rule. F11 and Alt+Enter toggle a window with the chosen fullscreen
+   kind, which changes nothing here: only the player's saved choice does. */
+void recomp_d3d_presenter_set_display_mode(unsigned mode);
+
+/* PC Settings Lighting: evaluates fixed-function lights per pixel instead of
+   per vertex, from the next recorded draw. Starts from RECOMP_D3D_LIGHTING
+   (per-pixel); any thread. */
+void recomp_d3d_presenter_set_per_pixel_lighting(bool enabled);
+
+/* PC Settings Frame Rate: presenter-side semantic frame interpolation
+   (60 = off, 120 = 2x, 180 = 3x, 240 = 4x; 0 restores RECOMP_D3D_FPS).
+   Applies at the next presented frame; any thread. */
+void recomp_d3d_presenter_set_fps(uint32_t fps);
+/* Measured presented display frames per second over the last second, or 0
+   before a full second has passed or when interpolation is off. */
+uint32_t recomp_d3d_presenter_output_fps(void);
 
 /* Observation only: reports which guest texture formats draws actually
    sampled, and which ones a draw asked for but the presenter could not

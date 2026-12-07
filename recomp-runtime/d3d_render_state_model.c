@@ -1,6 +1,7 @@
 #include "d3d_render_state_model.h"
 #include <stddef.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 enum {
@@ -201,6 +202,20 @@ bool recomp_d3d_get_simple_render_state(
     return true;
 }
 
+RecompD3dCullMode recomp_d3d_cull_state(const RecompD3dRenderStateModel *model)
+{
+    if (model == NULL) {
+        return RECOMP_D3D_CULL_NONE;
+    }
+    if (model->cull_mode == D3D_CULL_CW) {
+        return RECOMP_D3D_CULL_CLOCKWISE;
+    }
+    if (model->cull_mode == D3D_CULL_CCW) {
+        return RECOMP_D3D_CULL_COUNTER_CLOCKWISE;
+    }
+    return RECOMP_D3D_CULL_NONE;
+}
+
 bool recomp_d3d_polygon_offset(
     const RecompD3dRenderStateModel *model, int32_t *units, float *slope)
 {
@@ -279,6 +294,24 @@ static bool simple_or_absent(
     return recomp_d3d_get_simple_render_state(model, method, value);
 }
 
+/* An unmapped value leaves the field at its Xbox D3D8 default, so log each
+   method/value pair once instead of letting it pass silently (0xf005 once drew
+   as the default ADD). Per-thread tables keep this race-free. */
+static void report_unmapped(uint32_t method, uint32_t value, bool mapped)
+{
+    static _Thread_local struct { uint32_t method, value; } seen[32];
+    static _Thread_local size_t count;
+    if (mapped) return;
+    for (size_t i = 0u; i < count; ++i)
+        if (seen[i].method == method && seen[i].value == value) return;
+    if (count == sizeof seen / sizeof seen[0]) return;
+    seen[count].method = method;
+    seen[count].value = value;
+    ++count;
+    fprintf(stderr, "recomp d3d: unmapped NV2A value method=%05x value=%08x\n",
+        (unsigned)method, (unsigned)value);
+}
+
 void recomp_d3d_depth_state(
     const RecompD3dRenderStateModel *model,
     RecompD3dDepthState *state)
@@ -319,19 +352,22 @@ void recomp_d3d_depth_state(
         state->depth_write_enable = value != 0u;
     }
     if (simple_or_absent(model, D3D_METHOD_DEPTH_FUNC, &value)) {
-        recomp_d3d_compare_func_from_nv(value, &state->depth_func);
+        report_unmapped(D3D_METHOD_DEPTH_FUNC, value,
+            recomp_d3d_compare_func_from_nv(value, &state->depth_func));
     }
     if (simple_or_absent(model, D3D_METHOD_ALPHA_TEST_ENABLE, &value)) {
         state->alpha_test_enable = value != 0u;
     }
     if (simple_or_absent(model, D3D_METHOD_ALPHA_FUNC, &value)) {
-        recomp_d3d_compare_func_from_nv(value, &state->alpha_func);
+        report_unmapped(D3D_METHOD_ALPHA_FUNC, value,
+            recomp_d3d_compare_func_from_nv(value, &state->alpha_func));
     }
     if (simple_or_absent(model, D3D_METHOD_ALPHA_REF, &value)) {
         state->alpha_ref = value & 0xffu;
     }
     if (simple_or_absent(model, D3D_METHOD_STENCIL_FUNC, &value)) {
-        recomp_d3d_compare_func_from_nv(value, &state->stencil_func);
+        report_unmapped(D3D_METHOD_STENCIL_FUNC, value,
+            recomp_d3d_compare_func_from_nv(value, &state->stencil_func));
     }
     if (simple_or_absent(model, D3D_METHOD_STENCIL_REF, &value)) {
         state->stencil_ref = value & 0xffu;
@@ -343,13 +379,16 @@ void recomp_d3d_depth_state(
         state->stencil_write_mask = value & 0xffu;
     }
     if (simple_or_absent(model, D3D_METHOD_STENCIL_FAIL, &value)) {
-        recomp_d3d_stencil_op_from_nv(value, &state->stencil_fail);
+        report_unmapped(D3D_METHOD_STENCIL_FAIL, value,
+            recomp_d3d_stencil_op_from_nv(value, &state->stencil_fail));
     }
     if (simple_or_absent(model, D3D_METHOD_STENCIL_ZFAIL, &value)) {
-        recomp_d3d_stencil_op_from_nv(value, &state->stencil_zfail);
+        report_unmapped(D3D_METHOD_STENCIL_ZFAIL, value,
+            recomp_d3d_stencil_op_from_nv(value, &state->stencil_zfail));
     }
     if (simple_or_absent(model, D3D_METHOD_STENCIL_PASS, &value)) {
-        recomp_d3d_stencil_op_from_nv(value, &state->stencil_pass);
+        report_unmapped(D3D_METHOD_STENCIL_PASS, value,
+            recomp_d3d_stencil_op_from_nv(value, &state->stencil_pass));
     }
 }
 
@@ -433,8 +472,13 @@ bool recomp_d3d_blend_op_from_nv(uint32_t value, RecompD3dBlendOp *op)
     case 0x800bu:
         *op = RECOMP_D3D_BLEND_OP_REVERSE_SUBTRACT;
         return true;
+    case 0xf005u:
+        /* REVSUBTRACTSIGNED as dst - src; the signed range is not modelled
+           (docs/bring-up.md). */
+        *op = RECOMP_D3D_BLEND_OP_REVERSE_SUBTRACT;
+        return true;
     default:
-        /* The signed NV extensions (0xf005/0xf006) have no host equivalent. */
+        /* ADDSIGNED (0xf006) has no observed caller. */
         return false;
     }
 }
@@ -472,16 +516,19 @@ void recomp_d3d_blend_state(
             ((value & 0x01000000u) != 0u ? 8u : 0u));
     }
     if (simple_or_absent(model, D3D_METHOD_BLEND_SRC, &value)) {
-        recomp_d3d_blend_factor_from_nv(value, &state->src_factor);
+        report_unmapped(D3D_METHOD_BLEND_SRC, value,
+            recomp_d3d_blend_factor_from_nv(value, &state->src_factor));
     }
     if (simple_or_absent(model, D3D_METHOD_BLEND_DST, &value)) {
-        recomp_d3d_blend_factor_from_nv(value, &state->dst_factor);
+        report_unmapped(D3D_METHOD_BLEND_DST, value,
+            recomp_d3d_blend_factor_from_nv(value, &state->dst_factor));
     }
     if (simple_or_absent(model, D3D_METHOD_BLEND_COLOR, &value)) {
         state->constant_color = value;
     }
     if (simple_or_absent(model, D3D_METHOD_BLEND_EQUATION, &value)) {
-        recomp_d3d_blend_op_from_nv(value, &state->op);
+        report_unmapped(D3D_METHOD_BLEND_EQUATION, value,
+            recomp_d3d_blend_op_from_nv(value, &state->op));
     }
 }
 
@@ -507,8 +554,8 @@ bool recomp_d3d_texture_factor_modulate_selected(
 bool recomp_d3d_reflection_material(const uint32_t stages[4][32])
 {
     if (stages == NULL) return false;
-    const bool third = stages[3][12] != 1u;
-    const uint32_t blend = stages[1][12];
+    const bool third = stages[3][RECOMP_D3D_TSS_COLOROP] != 1u;
+    const uint32_t blend = stages[1][RECOMP_D3D_TSS_COLOROP];
     if ((blend != 14u && blend != 16u) || (third && blend != 14u)) return false;
     const uint32_t arguments[4][6] = {
         {2u, 2u, 1u, 4u, 2u, 0u},
@@ -519,37 +566,56 @@ bool recomp_d3d_reflection_material(const uint32_t stages[4][32])
     /* Stage 2 modulates by diffuse or, in material modes 9 and 11 (table
        0x7affc8), by its own texture. */
     const uint32_t texture_final[6] = {4u, 2u, 1u, 4u, 2u, 1u};
-    static const uint32_t offsets[] = {12u, 14u, 15u, 16u, 18u, 19u};
+    static const uint32_t offsets[] = {
+        RECOMP_D3D_TSS_COLOROP,
+        RECOMP_D3D_TSS_COLORARG1,
+        RECOMP_D3D_TSS_COLORARG2,
+        RECOMP_D3D_TSS_ALPHAOP,
+        RECOMP_D3D_TSS_ALPHAARG1,
+        RECOMP_D3D_TSS_ALPHAARG2,
+    };
     for (uint32_t stage = 0u; stage < (third ? 4u : 3u); ++stage) {
         bool texture_match = !third && stage == 2u;
         /* Material mode 21 (0x7affc8) blends stage-1 color only; its alpha
            entry 18 (0x7b0078) is SELECTARG1(CURRENT). */
-        const bool color_only = stage == 1u && stages[1][16] == 2u && stages[1][18] == 1u;
+        const bool color_only = stage == 1u &&
+            stages[1][RECOMP_D3D_TSS_ALPHAOP] == 2u &&
+            stages[1][RECOMP_D3D_TSS_ALPHAARG1] == 1u;
         for (uint32_t i = 0u; i < 6u; ++i) {
             if (stage == 2u && stages[stage][offsets[i]] != texture_final[i]) texture_match = false;
         }
         for (uint32_t i = 0u; i < (color_only ? 3u : 6u) && !texture_match; ++i) {
             if (stages[stage][offsets[i]] != arguments[third && stage == 2u ? 1u : stage][i]) return false;
         }
-        if (stages[stage][20] != 0u) return false;
+        if (stages[stage][RECOMP_D3D_TSS_RESULTARG] != 0u) return false;
     }
     for (uint32_t stage = 0u; stage < (third ? 3u : 2u); ++stage) {
         /* D3DTADDRESS WRAP (1) or CLAMP (3); BORDER needs D3DTSS_BORDERCOLOR. */
-        if ((stages[stage][0] != 1u && stages[stage][0] != 3u) ||
-            (stages[stage][1] != 1u && stages[stage][1] != 3u) ||
-            stages[stage][3] != 2u || stages[stage][4] != 2u ||
-            stages[stage][9] != 0u || stages[stage][10] != 0u ||
-            (stages[stage][11] != 0u && (stage == 2u || stages[stage][11] != 4u))) return false;
+        if ((stages[stage][RECOMP_D3D_TSS_ADDRESSU] != 1u &&
+             stages[stage][RECOMP_D3D_TSS_ADDRESSU] != 3u) ||
+            (stages[stage][RECOMP_D3D_TSS_ADDRESSV] != 1u &&
+             stages[stage][RECOMP_D3D_TSS_ADDRESSV] != 3u) ||
+            stages[stage][RECOMP_D3D_TSS_MINFILTER] != 2u ||
+            stages[stage][RECOMP_D3D_TSS_MAGFILTER] != 2u ||
+            stages[stage][RECOMP_D3D_TSS_COLORKEYOP] != 0u ||
+            stages[stage][RECOMP_D3D_TSS_COLORSIGN] != 0u ||
+            (stages[stage][RECOMP_D3D_TSS_ALPHAKILL] != 0u &&
+             (stage == 2u || stages[stage][RECOMP_D3D_TSS_ALPHAKILL] != 4u))) {
+            return false;
+        }
     }
     /* Any blend stage may take camera-space reflection coordinates (COUNT2,
        byte +0xf mode 1 of table 0x7b018c); mode 0 reads mesh UV0 instead. */
     bool generated[3], mesh[3];
     for (uint32_t stage = 0u; stage < 3u; ++stage) {
-        generated[stage] = stages[stage][21] == 2u && stages[stage][28] == 0x30000u;
-        mesh[stage] = stages[stage][21] == 0u && stages[stage][28] == 0u;
+        generated[stage] = stages[stage][RECOMP_D3D_TSS_TEXTURETRANSFORMFLAGS] == 2u &&
+            stages[stage][RECOMP_D3D_TSS_TEXCOORDINDEX] == 0x30000u;
+        mesh[stage] = stages[stage][RECOMP_D3D_TSS_TEXTURETRANSFORMFLAGS] == 0u &&
+            stages[stage][RECOMP_D3D_TSS_TEXCOORDINDEX] == 0u;
     }
     return (mesh[0] || generated[0]) && (mesh[1] || generated[1]) &&
-        (!third || ((mesh[2] || generated[2]) && stages[3][21] == 0u));
+        (!third || ((mesh[2] || generated[2]) &&
+            stages[3][RECOMP_D3D_TSS_TEXTURETRANSFORMFLAGS] == 0u));
 }
 
 bool recomp_d3d_diffuse_rgb_is_zero(

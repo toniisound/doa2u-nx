@@ -4,21 +4,33 @@
 #include "d3d8_state_adapter.h"
 #include "d3d8_resource_adapter.h"
 #include "d3d8_draw_adapter.h"
+#include "combo_hud.h"
+#include "hold_feedback.h"
+#include "story_roster.h"
+#include "vs_cpu.h"
+#include "hit_voice.h"
+#include "ko_replay.h"
 #include "cpu_costume.h"
 #include "dsound_api_adapter.h"
 #include "fiber_adapter.h"
 #include "free_camera_adapter.h"
+#include "game_decomp.h"
+#include "game_hud_text.h"
 #include "input_adapter.h"
 #include "kernel_abi.h"
 #include "mwply_adapter.h"
-#include "netplay_guest.h"
+#include "live_fight.h"
+#include "live_xapi.h"
 #include "xapi_time_adapter.h"
 #include "xbox_memory_layout.h"
 #include "stop_report.h"
 #include "stage_select.h"
+#include "select_memory.h"
 #include "unlock_profile.h"
 #include "pc_settings.h"
+#include "fight_menu.h"
 #include "runner_assets.h"
+#include "menu_categories.h"
 #include "menu_quit.h"
 #include <stdbool.h>
 #include <stdio.h>
@@ -131,23 +143,31 @@ extern void sub_00280460(void);
    0x27a070, 0x27a430, 0x280460, every reader of 0x877ea0) build their
    projection and cone from the back buffer's 720/480 there instead. At 32:9
    Koku An's mirrored floor covered only the middle 42% and smeared its edge
-   texels over the rest (issue #139), so they get the shape too; 16:9 keeps
-   the game's 1.5. */
-static void with_screen_float(uint32_t address, float shaped, void (*body)(void))
+   texels over the rest (issue #139), so they get the shape too, 16:9
+   included: there the game's 1.5 smeared its outer 8%. A Live fight's desync
+   check does not hash the projections, so online keeps the shape too. */
+static void with_screen_float(uint32_t address, float shaped, bool at_16_9, void (*body)(void))
 {
     uint8_t *slot = recomp_memory(address, sizeof(float));
     float saved;
     memcpy(&saved, slot, sizeof saved);
-    if ((recomp_kernel_video_flags() & 0x00010000u) != 0u && recomp_kernel_widescreen_aspect() != 16.0f / 9.0f)
+    if ((recomp_kernel_video_flags() & 0x00010000u) != 0u &&
+        (at_16_9 || recomp_kernel_widescreen_aspect() != 16.0f / 9.0f))
         memcpy(slot, &shaped, sizeof shaped);
     body();
     memcpy(slot, &saved, sizeof saved);
 }
-static void camera_setup(void) { with_screen_float(0x003c2cecu, 1.0f / recomp_kernel_widescreen_aspect(), sub_00034E10); }
-static void camera_query(void) { with_screen_float(0x003c2cecu, 1.0f / recomp_kernel_widescreen_aspect(), sub_00036490); }
+static void camera_setup(void)
+{
+    with_screen_float(0x003c2cecu, 1.0f / recomp_kernel_widescreen_aspect(), false, sub_00034E10);
+}
+static void camera_query(void)
+{
+    with_screen_float(0x003c2cecu, 1.0f / recomp_kernel_widescreen_aspect(), false, sub_00036490);
+}
 static void with_mirror_shape(void (*body)(void))
 {
-    with_screen_float(0x00877ea0u, recomp_kernel_widescreen_aspect(), body);
+    with_screen_float(0x00877ea0u, recomp_kernel_widescreen_aspect(), true, body);
 }
 static void water_mirror_camera(void) { with_mirror_shape(sub_0026C2E0); }
 static void floor_mirror_camera(void) { with_mirror_shape(sub_00279D60); }
@@ -213,13 +233,19 @@ static void launch_new_image(void)
 
 static RecompFunction manual_chain(uint32_t guest_address)
 {
+    /* Xbox Live at the XOnline/XNet boundary, first: with a backend installed
+       this replaces the guest's library; with none it returns NULL (offline). */
+    RecompFunction live = recomp_live_lookup(guest_address);
+    if (live != NULL) return live;
+    RecompFunction live_fight = recomp_live_fight_lookup(guest_address);
+    if (live_fight != NULL) return live_fight;
     RecompFunction stage = recomp_stage_select_lookup_manual(guest_address);
     if (stage != NULL) return stage;
+    RecompFunction decomp = recomp_game_decomp_lookup_manual(guest_address);
+    if (decomp != NULL) return decomp;
     if (guest_address == 0x000d92c0u) return skip_startup_legal;
     if (recomp_skip_intro && guest_address == 0x000d9300u) return skip_startup_logo;
     if (recomp_skip_intro && guest_address == 0x00069180u) return movie_scene_tick;
-    RecompFunction netplay = recomp_netplay_guest_lookup_manual(guest_address);
-    if (netplay != NULL) return netplay;
     if (guest_address == 0x002bab9du) return launch_new_image;
     if (guest_address == 0x00336dfeu) return crt_fmod_intrinsic;
     if (guest_address == 0x002bd531u) return host_kernel_init_segment;
@@ -246,14 +272,34 @@ static RecompFunction manual_chain(uint32_t guest_address)
     /* The free camera wraps the camera build, only while it is allowed. */
     if (function == NULL) function = recomp_free_camera_lookup_manual(guest_address);
     if (function == NULL) function = recomp_cpu_costume_lookup_manual(guest_address);
+    /* Character Select starts on each pad's last pick; Stage Select on its last stage. */
+    if (function == NULL) function = recomp_select_memory_lookup_manual(guest_address);
+    /* The combo counter, critical bar and life bar colour (combo_hud.c). */
+    if (function == NULL) function = recomp_combo_hud_lookup_manual(guest_address);
+    /* The game-font HUD text module's flush hook (game_hud_text.c). */
+    if (function == NULL) function = recomp_game_hud_text_lookup_manual(guest_address);
+    /* Sparring's hold verdict (hold_feedback.c). */
+    if (function == NULL) function = recomp_hold_feedback_lookup_manual(guest_address);
+    /* The fighters' hit grunts and KO cries (hit_voice.c). */
+    if (function == NULL) function = recomp_hit_voice_lookup_manual(guest_address);
+    /* The Dynamic KO replay's last pass (ko_replay.c). */
+    if (function == NULL) function = recomp_ko_replay_lookup_manual(guest_address);
     /* Unlock Everything keeps saves and awards to what was earned. */
     if (function == NULL) function = recomp_unlock_profile_lookup_manual(guest_address);
-    /* PC SETTINGS in the game's Options menu. */
+    /* PC SETTINGS, a page of the game's Options menu. */
     if (function == NULL) function = recomp_pc_settings_lookup_manual(guest_address);
-    /* Quit Game, the main menu's last entry. */
+    /* PHOTO MODE and QUICK SETTINGS in the fight's pause menu. */
+    if (function == NULL) function = recomp_fight_menu_lookup_manual(guest_address);
+    /* PC Settings, the Jukebox and Quit Game on the main menu. */
     if (function == NULL) function = recomp_menu_quit_lookup_manual(guest_address);
-    /* The runner's own sprites (PC Settings' label, Quit Game's). */
+    /* XMB-style categories on the main menu carousel. */
+    if (function == NULL) function = recomp_menu_categories_lookup_manual(guest_address);
+    /* The runner's own sprites (the main menu's labels and pictures). */
     if (function == NULL) function = recomp_runner_assets_lookup_manual(guest_address);
+    /* Hitomi and Bayman among story mode's random opponents (story_roster.c). */
+    if (function == NULL) function = recomp_story_roster_lookup_manual(guest_address);
+    /* Versus against the CPU with one controller (vs_cpu.c). */
+    if (function == NULL) function = recomp_vs_cpu_lookup_manual(guest_address);
     return function;
 }
 

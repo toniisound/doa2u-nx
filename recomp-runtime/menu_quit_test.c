@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "menu_quit.h"
 #include "quit_icon.h"
-#include "quit_prompt.h"
 #include "runner_assets.h"
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,9 +62,20 @@ static void ret(uint32_t eax) { recomp_runtime.registers.eax = eax; recomp_runti
 /* The game, faked. */
 static unsigned language = 1u, unlocked = 16u, invalidated;
 static uint32_t sounds[16], sound_count;
-static bool confirm_this_frame;
+static bool confirm_this_frame, dialog_confirm_this_frame;
 void recomp_d3d8_invalidate_textures(uint32_t base, uint32_t size) { (void)base; (void)size; ++invalidated; }
-void recomp_stop(int code, const char *format, ...) { fprintf(stderr, "stop %d: %s\n", code, format); abort(); }
+/* Quitting jumps back to the test; any other stop is a failure. */
+static jmp_buf stopped;
+static unsigned quits;
+void recomp_stop(int code, const char *format, ...)
+{
+    if (code == 0 && strcmp(format, "player-quit") == 0) {
+        ++quits;
+        longjmp(stopped, 1);
+    }
+    fprintf(stderr, "stop %d: %s\n", code, format);
+    abort();
+}
 void sub_000212E0(void) { ret(language); }
 void sub_0006A3E0(void) { ret(0x1234u); }
 void sub_00134330(void)
@@ -78,18 +89,31 @@ void sub_000AA970(void) { ret(0x5555u); }
 void sub_000AA9B0(void) { ret(0x6666u); }
 void sub_001343D0(void) { ret(5u); }
 void sub_001345C0(void) { ret(0x95u); }
-static unsigned cancels;
-void sub_00135AE0(void) { ++cancels; ret(1u); }
 void sub_000FED70(void) { if (sound_count < 16u) sounds[sound_count++] = arg(1u); ret(0u); }
-/* The menu's update: the confirm plays sound 0x24 through the hooked call. */
+void sub_00127840(void) { ret(0u); }
+void sub_001285F0(void) { ret(0u); }
+void sub_00075A50(void) { ret(0u); }
+void sub_0011B3F0(void) { ret(0u); }
+void sub_0011B450(void) { ret(0u); }
+void sub_000FE450(void) { ret(0u); }
+void sub_000A0920(void) { ret(0u); }
+void sub_002BB87E(void) { ret(0u); }
+/* The menu's update: the carousel's confirm starts its leave (0x127840 with 2,
+   on the carousel) and plays sound 0x24; a dialog in the same update (the
+   first boot's profile screen) plays 0x24 alone. */
 void sub_0013B850(void)
 {
+    const uint32_t saved = recomp_runtime.registers.esp;
     if (confirm_this_frame) {
-        const uint32_t id = 0x24u;
-        const uint32_t saved = recomp_runtime.registers.esp;
+        const uint32_t leave[3] = {2u, 20u, 0u}, id = 0x24u;
+        recomp_runtime.registers.ecx = 0x00df5d28u;
+        hook(0x00127840u, leave, 3u);
         hook(0x000fed70u, &id, 1u);
-        recomp_runtime.registers.esp = saved;
+    } else if (dialog_confirm_this_frame) {
+        const uint32_t id = 0x24u;
+        hook(0x000fed70u, &id, 1u);
     }
+    recomp_runtime.registers.esp = saved;
     ret(1u);
 }
 
@@ -138,17 +162,9 @@ static void frame(void)
     hook(0x0013b850u, &ctx, 1u);
 }
 
-static RecompInputGamepad pad_with(uint16_t buttons, uint8_t a, uint8_t b)
-{
-    RecompInputGamepad pad;
-    memset(&pad, 0, sizeof pad);
-    pad.buttons = buttons;
-    pad.analog_buttons[0] = a;
-    pad.analog_buttons[1] = b;
-    return pad;
-}
-
-static bool idle(RecompInputGamepad pad) { return pad.buttons == 0u && pad.analog_buttons[0] == 0u && pad.analog_buttons[1] == 0u; }
+static unsigned jukebox_opens, pc_opens;
+static void fake_jukebox_request(void) { ++jukebox_opens; }
+static void fake_pc_request(void) { ++pc_opens; }
 
 int main(void)
 {
@@ -227,11 +243,13 @@ int main(void)
     expect("quit mode", hook(0x001343d0u, &ctx, 1u) == QUIT_MODE);
     *recomp_memory(MENU + 0x120u, 1u) = 2u;
     expect("game modes", hook(0x001343d0u, &ctx, 1u) == 5u);
-    const uint32_t mode = QUIT_MODE, other_mode = 3u;
+    const uint32_t mode = QUIT_MODE, other_mode = 3u, versus_mode = 5u;
     const uint32_t help = hook(0x001345c0u, &mode, 1u);
-    uint32_t german = 0u;
+    uint32_t german = 0u, english = 0u;
     expect("help", help == RECOMP_RUNNER_TEXT_QUIT && hook(0x001345c0u, &other_mode, 1u) == 0x95u &&
         recomp_runner_text_lookup(help, 3u, &german) && rd16(german) == 'D');
+    expect("versus help", hook(0x001345c0u, &versus_mode, 1u) == RECOMP_RUNNER_TEXT_VERSUS &&
+        recomp_runner_text_lookup(RECOMP_RUNNER_TEXT_VERSUS, 1u, &english) && rd16(english) == 'F');
 
     /* Fewer unlocked: Quit Game follows the listed ones. */
     unlocked = 12u;
@@ -239,42 +257,120 @@ int main(void)
     position = 12u;
     expect("short list", *recomp_memory(COUNT, 1u) == 13u && hook(0x001343a0u, &position, 1u) == quit_entry);
 
-    /* Confirming another entry does nothing; confirming Quit Game asks with
-       the runner's quit prompt. */
+    /* Confirming another entry does nothing; confirming Quit Game quits to
+       the desktop at once, without asking. */
     wr32(SELECTED, 3u);
     confirm_this_frame = true;
     frame();
-    expect("other confirm", !recomp_quit_prompt_open() && sound_count == 1u && sounds[0] == 0x24u);
+    expect("other confirm", quits == 0u && sound_count == 1u && sounds[0] == 0x24u);
     wr32(SELECTED, QUIT_MODE);
-    frame();
+    /* A dialog's confirm in the menu's update (the first boot's region or
+       profile screen) is not the carousel's, whatever the carousel shows. */
     confirm_this_frame = false;
-    expect("asks", recomp_quit_prompt_open());
-    RecompInputGamepad pad = pad_with(0u, 0xffu, 0u);
-    expect("prompt hides the A that chose it", recomp_quit_prompt_filter(0u, &pad, 0u) == RECOMP_QUIT_OPENED &&
-        idle(pad));
+    dialog_confirm_this_frame = true;
     frame();
-    expect("menu waits while asked", cancels == 0u);
-    pad = pad_with(0u, 0u, 0u);
-    recomp_quit_prompt_filter(0u, &pad, 10u);
-    pad = pad_with(0u, 0u, 0xffu);
-    expect("B keeps playing", recomp_quit_prompt_filter(0u, &pad, 20u) == RECOMP_QUIT_CANCELLED && idle(pad));
+    dialog_confirm_this_frame = false;
+    expect("dialog confirm does not quit", quits == 0u);
+    /* A stale mode under another entry's confirm does not quit either. */
+    confirm_this_frame = true;
     frame();
-    expect("menu brought back", cancels == 1u && sounds[sound_count - 1u] == 0x29u);
-    frame();
-    expect("brought back once", cancels == 1u);
+    expect("other entry under quit mode does not quit", quits == 0u);
+    *recomp_memory(MENU + 0x120u, 1u) = 12u;
+    const uint32_t esp = recomp_runtime.registers.esp;
+    if (setjmp(stopped) == 0) frame();
+    recomp_runtime.registers.esp = esp;
+    confirm_this_frame = false;
+    expect("quits at once", quits == 1u);
 
-    /* Again, and A quits: the runner stops, and the menu is left alone. */
-    pad = pad_with(0u, 0u, 0u);
-    recomp_quit_prompt_filter(0u, &pad, 30u);
+    /* The Jukebox: one more entry before Quit Game, with its own pictures and
+       label; its confirm opens it, and its close brings the menu back. */
+    recomp_runner_assets_reset();
+    recomp_menu_quit_set_jukebox(fake_jukebox_request);
+    const unsigned before_jukebox = invalidated;
+    recomp_menu_quit_install();
+    expect("jukebox pictures drawn", invalidated == before_jukebox + 4u);
+    unlocked = 16u;
+    hook(0x00134330u, &none, 1u);
+    expect("count with the jukebox", *recomp_memory(COUNT, 1u) == 18u);
+    position = 16u;
+    const uint32_t jukebox_entry = hook(0x001343a0u, &position, 1u);
+    expect("jukebox entry", rd32(jukebox_entry) == 0x0au && rd32(jukebox_entry + 4u) == (0x1f0u << 16 | 5u) &&
+        rd32(jukebox_entry + 8u) == (0x1f0u << 16 | 6u) && rd32(jukebox_entry + 12u) == (0x1f0u << 16 | 7u));
+    const uint32_t jukebox_label = 0x1f0u << 16 | 5u;
+    const uint32_t jukebox_rect = hook(0x000aa970u, &jukebox_label, 1u);
+    expect("jukebox label", rd16(jukebox_rect + 4u) > 70u && rd16(jukebox_rect + 4u) <= 128u && rd16(jukebox_rect + 6u) == 24u);
+    position = 17u;
+    expect("quit after the jukebox", rd32(hook(0x001343a0u, &position, 1u)) == QUIT_MODE);
+    *recomp_memory(MENU + 0x120u, 1u) = 16u;
+    expect("jukebox mode is Options'", hook(0x001343d0u, &ctx, 1u) == 0x0au);
+    const uint32_t options_mode = 0x0au;
+    expect("jukebox help", hook(0x001345c0u, &options_mode, 1u) == RECOMP_RUNNER_TEXT_JUKEBOX);
+    wr32(SELECTED, 0x0au);
     confirm_this_frame = true;
     frame();
     confirm_this_frame = false;
-    pad = pad_with(0u, 0u, 0u);
-    expect("asks again", recomp_quit_prompt_filter(0u, &pad, 40u) == RECOMP_QUIT_OPENED);
-    pad = pad_with(0u, 0xffu, 0u);
-    expect("A quits", recomp_quit_prompt_filter(0u, &pad, 50u) == RECOMP_QUIT_CHOSEN);
+    expect("jukebox asked for", jukebox_opens == 1u && quits == 1u);
+    /* Options itself (another position, the same mode) asks for nothing. */
+    *recomp_memory(MENU + 0x120u, 1u) = 9u;
+    expect("options help", hook(0x001345c0u, &options_mode, 1u) == 0x95u);
+    confirm_this_frame = true;
     frame();
-    expect("no cancel after quitting", cancels == 1u);
+    confirm_this_frame = false;
+    expect("options alone", jukebox_opens == 1u);
+    /* A Live logon clears the request with the menu still built. */
+    recomp_menu_quit_set_jukebox(NULL);
+    *recomp_memory(MENU + 0x120u, 1u) = 16u;
+    confirm_this_frame = true;
+    frame();
+    confirm_this_frame = false;
+    expect("logged-on jukebox entry asks for nothing", jukebox_opens == 1u);
+
+    /* PC Settings: one more entry before the Jukebox, with its own pictures and
+       label; its confirm asks for its page. */
+    static uint8_t pc_grey[QUIT_ICON_SIZE * QUIT_ICON_SIZE], pc_alpha[QUIT_ICON_SIZE * QUIT_ICON_SIZE];
+    recomp_pc_icon_draw(1.0f, pc_grey, pc_alpha);
+    expect("pc picture gear", pc_alpha[54 * 128 + 64] == 255u && pc_alpha[30 * 128 + 66] == 255u && pc_alpha[0] == 0u);
+    recomp_runner_assets_reset();
+    recomp_menu_quit_set_jukebox(fake_jukebox_request);
+    recomp_menu_quit_set_pc_settings(fake_pc_request);
+    const unsigned before_pc = invalidated;
+    recomp_menu_quit_install();
+    expect("pc pictures drawn", invalidated == before_pc + 6u);
+    hook(0x00134330u, &none, 1u);
+    expect("count with pc settings", *recomp_memory(COUNT, 1u) == 19u);
+    position = 16u;
+    const uint32_t pc_entry = hook(0x001343a0u, &position, 1u);
+    expect("pc entry", rd32(pc_entry) == 0x0au && rd32(pc_entry + 4u) == (0x1f0u << 16) &&
+        rd32(pc_entry + 8u) == (0x1f0u << 16 | 1u) && rd32(pc_entry + 12u) == (0x1f0u << 16 | 9u));
+    const uint32_t pc_label = 0x1f0u << 16;
+    const uint32_t pc_rect = hook(0x000aa970u, &pc_label, 1u);
+    /* 6 lean + P 10, C 12.5, space 9, SETTINGS 83: 120.5, and the shadow's 8 capped at the sprite's 128. */
+    expect("pc label", rd16(pc_rect + 4u) == 128u && rd16(pc_rect + 6u) == 24u);
+    position = 17u;
+    expect("jukebox after pc settings", rd32(hook(0x001343a0u, &position, 1u) + 4u) == jukebox_label);
+    position = 18u;
+    expect("quit last", rd32(hook(0x001343a0u, &position, 1u)) == QUIT_MODE);
+    *recomp_memory(MENU + 0x120u, 1u) = 16u;
+    expect("pc mode is Options'", hook(0x001343d0u, &ctx, 1u) == 0x0au);
+    uint32_t pc_help_text = 0u;
+    const uint32_t pc_help = hook(0x001345c0u, &options_mode, 1u);
+    expect("pc help", pc_help == RECOMP_RUNNER_TEXT_PC_MENU && recomp_runner_text_lookup(pc_help, 1u, &pc_help_text) &&
+        rd16(pc_help_text) == 'G');
+    /* A dialog's confirm in the menu's update (the profile screen) is not the carousel's. */
+    dialog_confirm_this_frame = true;
+    frame();
+    dialog_confirm_this_frame = false;
+    expect("dialog confirm asks for nothing", pc_opens == 0u && jukebox_opens == 1u);
+    wr32(SELECTED, 0x0au);
+    confirm_this_frame = true;
+    frame();
+    confirm_this_frame = false;
+    expect("pc asked for", pc_opens == 1u && jukebox_opens == 1u);
+    *recomp_memory(MENU + 0x120u, 1u) = 17u;
+    confirm_this_frame = true;
+    frame();
+    confirm_this_frame = false;
+    expect("jukebox still its own", pc_opens == 1u && jukebox_opens == 2u);
 
     if (failures == 0) printf("menu quit: all tests passed\n");
     return failures == 0 ? 0 : 1;

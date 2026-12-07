@@ -6,10 +6,13 @@
 
 enum {
     BUTTON_BACK = 0x0020u, HOLD_MS = 2000u, ANALOG_A = 0u, ANALOG_B = 1u,
-    STICK_IDLE = 7849, /* XInput's left-stick dead zone */
+    /* A stick past this reads as pushed. XInput's dead zone (7849) held a
+       drifting handheld stick (GPD Win 5) latched for good, so the latch
+       uses the threshold at which a stick counts as a direction instead. */
+    STICK_IDLE = 16000,
 };
 
-static bool open, requested;
+static bool open;
 static bool back_held[RECOMP_INPUT_PORT_COUNT];
 static uint64_t back_since[RECOMP_INPUT_PORT_COUNT];
 static bool latched[RECOMP_INPUT_PORT_COUNT]; /* swallowed until the pad is let go */
@@ -27,18 +30,12 @@ static bool pad_idle(const RecompInputGamepad *pad)
 
 bool recomp_quit_prompt_open(void)
 {
-    return open || requested;
-}
-
-void recomp_quit_prompt_request(void)
-{
-    requested = !open;
+    return open;
 }
 
 static RecompQuitEvent open_prompt(void)
 {
     open = true;
-    requested = false;
     for (unsigned i = 0u; i < RECOMP_INPUT_PORT_COUNT; ++i) latched[i] = true;
     memset(back_held, 0, sizeof back_held);
     return RECOMP_QUIT_OPENED;
@@ -47,7 +44,7 @@ static RecompQuitEvent open_prompt(void)
 RecompQuitEvent recomp_quit_prompt_filter(uint32_t port, RecompInputGamepad *pad, uint64_t now_ms)
 {
     if (port >= RECOMP_INPUT_PORT_COUNT) return RECOMP_QUIT_NONE;
-    RecompQuitEvent event = requested ? open_prompt() : RECOMP_QUIT_NONE;
+    RecompQuitEvent event = RECOMP_QUIT_NONE;
     if (pad == NULL) {
         back_held[port] = false; /* a pad plugged in later starts a fresh hold */
         return event;

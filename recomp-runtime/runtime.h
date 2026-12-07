@@ -1,6 +1,7 @@
 #ifndef DOAXBV_RECOMP_RUNTIME_H
 #define DOAXBV_RECOMP_RUNTIME_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -163,6 +164,12 @@ static inline uint8_t *recomp_memory_ram(uint32_t guest_address, size_t width)
     return NULL;
 }
 
+static inline uint8_t *recomp_memory_fast(uint32_t guest_address, size_t width)
+{
+    uint8_t *memory = recomp_memory_ram(guest_address, width);
+    return memory != NULL ? memory : recomp_memory(guest_address, width);
+}
+
 static inline uint32_t *recomp_memory_u32(uint32_t guest_address)
 {
     uint8_t *memory = recomp_memory_ram(guest_address, sizeof(uint32_t));
@@ -233,6 +240,23 @@ void recomp_runtime_state_restore(const void *state);
 bool recomp_runtime_state_equal(const void *left, const void *right, size_t size);
 
 extern uint32_t recomp_last_dispatch_address;
+
+/* x87 precision control (control word bits 8-9). PC=0 (24-bit precision)
+   rounds every arithmetic result to float precision while keeping the double
+   exponent range. Shared by generated code (recomp_types.h) and hand-decompiled
+   game routines (game_decomp.h). */
+static inline double recomp_fp_round24(double x)
+{
+    double ax = fabs(x);
+    int e;
+
+    if ((ax <= 3.4028234663852886e38 && ax >= 1.1754943508222875e-38) ||
+        ax == 0.0 || x != x || ax == INFINITY) {
+        return (double)(float)x;
+    }
+    x = frexp(x, &e);
+    return ldexp((double)(float)x, e);
+}
 
 #ifdef __cplusplus
 }

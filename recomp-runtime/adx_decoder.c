@@ -6,6 +6,16 @@
 static uint32_t be16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
 static uint32_t be32(const uint8_t *p) { return be16(p) << 16 | be16(p + 2); }
 
+void recomp_adx_coefficients(uint32_t sample_rate, uint32_t cutoff, int32_t *coef1, int32_t *coef2)
+{
+    /* The library computes the predictor in float from the high-pass cutoff. */
+    const float z = cosf(6.28318530718f * (float)cutoff / (float)sample_rate);
+    const float a = 1.41421353816986f - z, b = 0.414213538169861f;
+    const float c = (a - sqrtf((a + b) * (a - b))) / b;
+    *coef1 = (int16_t)(c * 8192.0f);
+    *coef2 = (int16_t)(c * c * -4096.0f);
+}
+
 uint32_t recomp_adx_open(RecompAdxDecoder *decoder, const uint8_t *bytes, uint32_t size)
 {
     memset(decoder, 0, sizeof *decoder);
@@ -16,16 +26,22 @@ uint32_t recomp_adx_open(RecompAdxDecoder *decoder, const uint8_t *bytes, uint32
     if (bytes[4] != 3u || bytes[5] != RECOMP_ADX_FRAME_BYTES || bytes[6] != 4u || bytes[0x13] != 0u ||
         channels == 0u || channels > RECOMP_ADX_MAX_CHANNELS || rate == 0u || cutoff == 0u)
         return 0u;
-    /* The library computes the predictor in float from the high-pass cutoff. */
-    const float z = cosf(6.28318530718f * (float)cutoff / (float)rate);
-    const float a = 1.41421353816986f - z, b = 0.414213538169861f;
-    const float c = (a - sqrtf((a + b) * (a - b))) / b;
     decoder->channels = channels;
     decoder->sample_rate = rate;
     decoder->total_samples = be32(bytes + 0x0c);
-    decoder->coef1 = (int16_t)(c * 8192.0f);
-    decoder->coef2 = (int16_t)(c * c * -4096.0f);
+    recomp_adx_coefficients(rate, cutoff, &decoder->coef1, &decoder->coef2);
     return data;
+}
+
+static inline int16_t decode_nibble(uint32_t raw, int32_t scale, int32_t coef1, int32_t coef2,
+    int32_t *h0, int32_t *h1)
+{
+    const int32_t nibble = (int32_t)(raw ^ 8u) - 8;
+    int32_t sample = nibble * scale + ((coef1 * *h0 + coef2 * *h1) >> 12);
+    if (sample > 32767) sample = 32767; else if (sample < -32768) sample = -32768;
+    *h1 = *h0;
+    *h0 = sample;
+    return (int16_t)sample;
 }
 
 uint32_t recomp_adx_decode(RecompAdxDecoder *decoder, const uint8_t *frames,
@@ -37,18 +53,34 @@ uint32_t recomp_adx_decode(RecompAdxDecoder *decoder, const uint8_t *frames,
         decoder->ended = true;
         return 0u;
     }
-    for (uint32_t ch = 0u; ch < decoder->channels; ++ch) {
-        const uint8_t *frame = frames + ch * RECOMP_ADX_FRAME_BYTES;
-        const int32_t scale = (int16_t)be16(frame) + 1;
-        int32_t *history = decoder->history[ch];
-        for (uint32_t i = 0u; i < RECOMP_ADX_FRAME_SAMPLES; ++i) {
-            const uint8_t byte = frame[2u + i / 2u];
-            const int32_t nibble = ((i & 1u ? byte & 0x0f : byte >> 4) ^ 8) - 8;
-            int32_t sample = nibble * scale + ((decoder->coef1 * history[0] + decoder->coef2 * history[1]) >> 12);
-            sample = sample > 32767 ? 32767 : sample < -32768 ? -32768 : sample;
-            history[1] = history[0];
-            history[0] = sample;
-            out[i * decoder->channels + ch] = (int16_t)sample;
+    const int32_t coef1 = decoder->coef1, coef2 = decoder->coef2;
+    if (decoder->channels == 2u) {
+        const uint8_t *f0 = frames, *f1 = frames + RECOMP_ADX_FRAME_BYTES;
+        const int32_t s0 = (int16_t)be16(f0) + 1, s1 = (int16_t)be16(f1) + 1;
+        int32_t h0_0 = decoder->history[0][0], h0_1 = decoder->history[0][1];
+        int32_t h1_0 = decoder->history[1][0], h1_1 = decoder->history[1][1];
+        for (uint32_t i = 0u; i < RECOMP_ADX_FRAME_SAMPLES / 2u; ++i) {
+            const uint8_t b0 = f0[2u + i], b1 = f1[2u + i];
+            out[4u * i + 0u] = decode_nibble(b0 >> 4, s0, coef1, coef2, &h0_0, &h0_1);
+            out[4u * i + 1u] = decode_nibble(b1 >> 4, s1, coef1, coef2, &h1_0, &h1_1);
+            out[4u * i + 2u] = decode_nibble(b0 & 0x0fu, s0, coef1, coef2, &h0_0, &h0_1);
+            out[4u * i + 3u] = decode_nibble(b1 & 0x0fu, s1, coef1, coef2, &h1_0, &h1_1);
+        }
+        decoder->history[0][0] = h0_0; decoder->history[0][1] = h0_1;
+        decoder->history[1][0] = h1_0; decoder->history[1][1] = h1_1;
+    } else {
+        const uint32_t channels = decoder->channels;
+        for (uint32_t ch = 0u; ch < channels; ++ch) {
+            const uint8_t *frame = frames + ch * RECOMP_ADX_FRAME_BYTES;
+            const int32_t scale = (int16_t)be16(frame) + 1;
+            int32_t h0 = decoder->history[ch][0], h1 = decoder->history[ch][1];
+            for (uint32_t i = 0u; i < RECOMP_ADX_FRAME_SAMPLES / 2u; ++i) {
+                const uint8_t byte = frame[2u + i];
+                out[(2u * i) * channels + ch] = decode_nibble(byte >> 4, scale, coef1, coef2, &h0, &h1);
+                out[(2u * i + 1u) * channels + ch] = decode_nibble(byte & 0x0fu, scale, coef1, coef2, &h0, &h1);
+            }
+            decoder->history[ch][0] = h0;
+            decoder->history[ch][1] = h1;
         }
     }
     uint32_t count = decoder->total_samples - decoder->decoded;

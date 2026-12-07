@@ -62,13 +62,13 @@ struct FakeSource {
     std::vector<XAUDIO2_BUFFER> queued;
     std::vector<void *> sends;
     std::map<void *, std::vector<float>> matrices;
-    unsigned send_calls = 0, matrix_calls = 0;
+    unsigned send_calls = 0, matrix_calls = 0, volume_calls = 0, ratio_calls = 0;
 
     void DestroyVoice() { check(!destroyed); destroyed = true; queued.clear(); }
     HRESULT Start() { started = true; return S_OK; }
     void GetState(XAUDIO2_VOICE_STATE *state, UINT32 flags);
-    HRESULT SetVolume(float gain) { volume = gain; return S_OK; }
-    HRESULT SetFrequencyRatio(float value) { ratio = value; return S_OK; }
+    HRESULT SetVolume(float gain) { ++volume_calls; volume = gain; return S_OK; }
+    HRESULT SetFrequencyRatio(float value) { ++ratio_calls; ratio = value; return S_OK; }
     HRESULT SetOutputVoices(const FakeVoiceSends *values)
     {
         ++send_calls;
@@ -104,7 +104,7 @@ static std::map<void *, FakeSource *> allocations;
 static unsigned com_balance, create_calls, release_calls;
 static bool create_unavailable, master_unavailable;
 static const char *fake_gain, *fake_surround;
-static unsigned gain_reads;
+static unsigned gain_reads, surround_reads;
 
 void FakeSource::GetState(XAUDIO2_VOICE_STATE *state, UINT32 flags)
 {
@@ -238,19 +238,25 @@ static void fakeComUninitialize() { check(com_balance == 1); --com_balance; }
    the allocator leaves the old PCM bytes intact. */
 namespace test_std {
 using std::atomic;
+using std::fabs;
 using std::fprintf;
 using std::isfinite;
 using std::memcpy;
 using std::memcmp;
 using std::memset;
+using std::memory_order_acquire;
 using std::memory_order_relaxed;
+using std::memory_order_release;
 using std::pow;
 using std::strcmp;
 using std::strtod;
 
 const char *getenv(const char *name)
 {
-    if (std::strcmp(name, "RECOMP_AUDIO_SURROUND") == 0) return fake_surround;
+    if (std::strcmp(name, "RECOMP_AUDIO_SURROUND") == 0) {
+        ++surround_reads;
+        return fake_surround;
+    }
     check(std::strcmp(name, "RECOMP_AUDIO_GAIN") == 0);
     ++gain_reads;
     return fake_gain;
@@ -322,27 +328,47 @@ int main()
         attempted = false;
         fake_gain = value;
         const unsigned reads = gain_reads;
+        const unsigned surround_before = surround_reads;
         recomp_audio_output_submit(0, pcm, sizeof pcm, 8000, 1, 16, 0);
         recomp_audio_output_submit(0, pcm, sizeof pcm, 8000, 1, 16, 0);
         check(!engine && create_calls == 0 && com_balance == 0 &&
-            gain_reads == reads + 1);
+            gain_reads == reads + 1 && surround_reads == surround_before + 1);
+        check(recomp_audio_output_speakers() == 2 &&
+            recomp_audio_output_speakers() == 2 &&
+            surround_reads == surround_before + 1);
         check(recomp_audio_output_ready() == (std::strcmp(value, "0") == 0) &&
             !recomp_audio_output_enabled());
         check(recomp_audio_output_set_reverb(&reverb_parameters) ==
             (std::strcmp(value, "0") == 0));
         check(recomp_audio_output_set_voice_routing(0, 1, mono_dry, mono_wet) ==
             (std::strcmp(value, "0") == 0));
+        check(surround_reads == surround_before + 1);
         check(effect_create_calls == 0 && effect_balance == 0);
         recomp_audio_output_shutdown();
         check(!recomp_audio_output_ready());
         summary_printed = false;
     }
+    /* Muted with surround enabled caches 6 speakers without re-reading getenv. */
+    attempted = false;
+    fake_gain = "0";
+    fake_surround = "1";
+    const unsigned muted_surround_before = surround_reads;
+    recomp_audio_output_initialize();
+    check(recomp_audio_output_speakers() == 6 &&
+        recomp_audio_output_speakers() == 6 &&
+        surround_reads == muted_surround_before + 1);
+    recomp_audio_output_shutdown();
+    summary_printed = false;
+    fake_surround = nullptr;
+
     attempted = false;
     fake_gain = "1";
     create_unavailable = true;
+    const unsigned fail_surround_before = surround_reads;
     recomp_audio_output_initialize();
     recomp_audio_output_submit(0, pcm, sizeof pcm, 8000, 1, 16, 0);
     check(!engine && create_calls == 1 && com_balance == 0 && !recomp_audio_output_ready());
+    check(recomp_audio_output_speakers() == 2 && surround_reads == fail_surround_before + 1);
     recomp_audio_output_shutdown();
     recomp_audio_output_shutdown();
     check(release_calls == 0);
@@ -401,7 +427,8 @@ int main()
     while (voices[0].queued < kQueueSize)
         recomp_audio_output_submit(0, pcm, sizeof pcm, 8000, 1, 16, 0);
     recomp_audio_output_submit(0, pcm, sizeof pcm, 8000, 1, 16, 0);
-    check(dropped_buffers == 1 && source->queued.size() == kQueueSize);
+    /* Cached volume skips redundant SetVolume COM calls across repeated submits. */
+    check(dropped_buffers == 1 && source->queued.size() == kQueueSize && source->volume_calls == 5);
 
     /* Growing a slot must only reallocate retired buffers. */
     const uint8_t *active = source->queued[2].pAudioData;
@@ -465,7 +492,7 @@ int main()
 
     /* Float keeps headroom, signed-zero silence, and byte/frame accounting. */
     float float_pcm[] = {0.0f, -0.0f, 1.5f, -1.5f};
-    const uint8_t *float_bytes = reinterpret_cast<const uint8_t *>(float_pcm);
+    const uint8_t *float_bytes = static_cast<const uint8_t *>(static_cast<const void *>(float_pcm));
     const auto nonzero_before = nonzero_buffers;
     const auto bytes_before = submitted_bytes;
     source = voices[1].source;
@@ -562,7 +589,7 @@ int main()
     check(!recomp_audio_output_set_reverb(nullptr) &&
         !recomp_audio_output_set_reverb(&invalid) &&
         !recomp_audio_output_set_voice_routing(10, 1, invalid_matrix, mono_wet) &&
-        !recomp_audio_output_set_voice_routing(10, 2, silent, silent) &&
+        !recomp_audio_output_set_voice_routing(10, 4, silent, silent) &&
         !recomp_audio_output_set_voice_routing(RECOMP_AUDIO_OUTPUT_SLOTS, 1, mono_dry, silent) &&
         recomp_audio_output_ready() && effect_parameter_calls == 1);
     invalid = reverb_parameters;
@@ -581,6 +608,23 @@ int main()
         voices[11].source->matrices[reverb_voice] == std::vector<float>(stereo_wet, stereo_wet + 4));
     recomp_audio_output_reset_voice(11);
     check(!routing[11].channels);
+
+    /* A suppressed replay can reuse a slot before its next audio arrives;
+       the new channel count takes effect when that audio replaces the voice. */
+    const float one_channel_dry[] = {1.0f, 0.0f};
+    check(recomp_audio_output_set_voice_routing(12, 1, one_channel_dry, silent));
+    recomp_audio_output_submit(12, pcm, sizeof pcm, 48000, 1, 16, 0);
+    source = voices[12].source;
+    check(source && source->format.nChannels == 1);
+    const unsigned stale_matrix_calls = source->matrix_calls;
+    check(recomp_audio_output_set_voice_routing(12, 2, stereo_dry, stereo_wet) &&
+        source->matrix_calls == stale_matrix_calls);
+    recomp_audio_output_submit(12, pcm, sizeof pcm, 48000, 2, 16, 0);
+    check(source->destroyed && voices[12].source->format.nChannels == 2 &&
+        voices[12].source->matrices[reverb_voice] ==
+            std::vector<float>(stereo_wet, stereo_wet + 4));
+    recomp_audio_output_reset_voice(12);
+
     const auto routed_submissions = submitted_buffers;
     recomp_audio_output_submit(10, pcm, sizeof pcm, 48000, 2, 16, 0);
     check(submitted_buffers == routed_submissions && recomp_audio_output_ready());
@@ -611,7 +655,7 @@ int main()
 
     /* Five point one: the master grows to six channels, source dry matrices
        and the stereo reverb return are explicit, and unrouted voices stay on
-       front left/right. */
+       front left/right; mono feeds both. */
     attempted = summary_printed = false;
     critical_error = S_OK;
     fake_surround = "1";
@@ -631,6 +675,9 @@ int main()
     recomp_audio_output_submit(31, pcm, sizeof pcm, 8000, 2, 16, 0);
     check(voices[31].source->matrices[master] == std::vector<float>(
         {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}));
+    recomp_audio_output_submit(RECOMP_AUDIO_OUTPUT_HIT_VOICE_SLOT, pcm, sizeof pcm, 8000, 1, 16, 0);
+    check(voices[RECOMP_AUDIO_OUTPUT_HIT_VOICE_SLOT].source->matrices[master] ==
+        std::vector<float>({1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f}));
     recomp_audio_output_shutdown();
     check(!engine && !reverb_voice && effect_balance == 0 && allocations.empty());
     fake_surround = "0";

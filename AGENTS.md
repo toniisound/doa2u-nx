@@ -12,6 +12,8 @@ D3D8 5849 device, frame and state APIs to the shared semantic presenter.
 DirectSound 5849 owns native device/buffer lifetime and PCM output.
 Effects-image download owns decoded maps/state and binds native I3DL2 reverb.
 XAPI fibers run on native Windows fibers through `fiber_adapter.c`.
+XOnline and XNet bind to the Live adapter (`live_xapi.c`) unless
+`RECOMP_LIVE=0`; read `docs/xbox-live.md` before extending it.
 3D voices render through the game's HRTF tables with crosstalk bins folded to
 stereo. Recording sends and additional DSP processing remain guarded.
 Read the audio limits in `docs/bring-up.md` before extending this adapter.
@@ -47,16 +49,23 @@ ask the user to save the program (Ctrl+S) after naming.
 2. Never commit an XBE, generated game C, retail bytes, extracted assets or
    filenames, saves, BIOS data, private paths, or local run evidence.
 3. Keep all private inputs and output under `private/`; only its README is
-   tracked. New public files must be included in `public-export.json`.
+   tracked. The exceptions are the players' `mods/`, `jukebox/` and
+   `textures/` folders beside the launcher, which stay gitignored. New public
+   files must be included in `public-export.json`.
 4. Report observed behavior; forced state remains a hypothesis.
-5. Keep the ISO in its original location and extract it only once. Use
-   hardlinks for play folders; do not copy disc trees or storage caches.
-6. Preserve imported discs, ISOs, play folders with saves, releases, and the
-   executable folder open in Ghidra. Remove task-owned scratch dumps when done.
+5. Keep the ISO in its original location and extract it only once. After a
+   build, `private/play-disc` holds the disc; `private/imported-disc` keeps
+   only its `receipt.json`. Use hardlinks for other play folders; do not copy
+   disc trees or storage caches.
+6. Preserve `private/play-disc` (the disc and saves), `private/imported-disc`
+   (receipt), ISOs, releases, and the executable folder open in Ghidra.
+   Remove task-owned scratch dumps when done.
+7. `tools/build_game.py <iso>` deletes `private/imported-disc/disc` after a
+   successful build; `--build-only` and `--lift-only` keep it.
 
 ## Lifter and shared source
 
-`tools/xboxrecomp` is pinned to `6d3b8ec99f5d411dc972f5d11de060a8d9085182`
+`tools/xboxrecomp` is pinned to `64d7ab516972fdb7ba5aa890afc7f6895145a2f3`
 on `NoRain211/xboxrecomp`'s `codex/doa2u-recipe` branch. This is an initial
 tooling baseline, not a validated DOA2U recipe. Use its upstream interfaces
 (`--manual-functions`, `--coalesce-functions`). Update its gitlink and the
@@ -74,9 +83,9 @@ Read the relevant decision before changing one of those boundaries.
 
 ## Checks and Git
 
-Run the public checks in `README.md` before committing or pushing. Keep the
+Run the public checks in `docs/development.md` before committing or pushing. Keep the
 diff scoped, preserve existing source style, and use LF for new text files.
 Use `type(scope): message` commit subjects under 72 characters.
 Publishing and merging require an explicit user request. The public remote
 and issue tracker are `NoRain211/doa2u-re`; package releases with
-`tools/package_test.py` as described in `README.md`.
+`tools/package_test.py` as described in `docs/development.md`.

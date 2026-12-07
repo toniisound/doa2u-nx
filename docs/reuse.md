@@ -10,13 +10,13 @@ use XC_VIDEO's widescreen bit without DOA3's extra letterbox flag. Shared-depth
 full-frame effects now retain depth under scaling/MSAA instead of inheriting
 the sister presenter's depth-disabled fallback.
 Screen shapes follow DOA3 `67e57e9` (its pull request 47): the
-`RECOMP_D3D_WIDESCREEN` `W:H` parser, the launchers' 16:10 and Ultrawide
+`RECOMP_D3D_WIDESCREEN` `W:H` parser, the launchers' 16:10 and 21:9 (formerly Ultrawide)
 choices, and the Direct3D 11 window that covers the screen and fits the
 picture into it. DOA2U widens its own projection builder instead of DOA3's
 constants and fits its 16:9 2D layer, where DOA3 narrows a 4:3 one.
 The Windows launcher follows committed DOA3 `tools/launcher.cs` at
-`6c782d5`: one C# file, built by the in-box .NET Framework 4 compiler into
-`Launcher.exe` (build, settings, play) and `DOA2U.exe` (play only). It keeps
+`6c782d5`: one C# file, built by the .NET SDK (`dotnet`, Roslyn targeting
+`net48`) into `Launcher.exe` (build, settings, play) and `DOA2U.exe` (play only). It keeps
 DOA3's Horizon Bar menu, controller, keyboard and mouse input. Its backdrop is
 an AI-generated (Gemini) castle bridge at night (`tools/launcher-background.jpg`),
 not DOA3's beach. The export
@@ -24,9 +24,8 @@ checker's hash-pinned `binary_files` come from DOA3's
 `tools/public_export.py` at the same commit; path, extension and size rules
 still apply to pinned files.
 Choices stay in `private/launcher.json`. DOA3's volume, free camera and
-swimsuit pages are omitted; DOA2U adds surround and intro-movie pages, extends
-MSAA through 32x, and runs its authenticated Python tools for the build and
-play. Resolution presets keep the same height/480 scaling contract.
+swimsuit pages are omitted; DOA2U adds surround and intro-movie pages and
+runs its authenticated Python tools for the build and play. Resolution presets keep the same height/480 scaling contract.
 The macOS (`tools/launcher_macos.swift`) and Linux (`tools/launcher_sdl.cpp`)
 launchers take the same Horizon Bar layout from committed DOA3 at `ce393e4`,
 with the same DOA2U pages and MSAA up to SDL_GPU's 8x; the SDL one draws the

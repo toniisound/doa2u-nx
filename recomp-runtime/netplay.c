@@ -1,14 +1,13 @@
-#ifdef _WIN32
-#define _CRT_RAND_S /* rand_s, from the system's secure random source */
-#endif
 #include "netplay.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include "netplay_wire.h"
+#include "platform_random.h"
 
 static void put_pad(uint8_t *out, const RecompInputGamepad *pad)
 {
@@ -31,9 +30,13 @@ static void get_pad(const uint8_t *in, RecompInputGamepad *pad)
     pad->thumb_ry = (int16_t)get16(in + 16);
 }
 
+/* Bumped when the packet layout changes, so builds that disagree drop each
+   other's packets. 2: pads travel as runs of identical ones. */
+enum { NETPLAY_VERSION = 2u };
+
 /* Layout: magic, sender's next frame, pads it holds from us, its advantage,
    first pad's frame, pad count, its newest desync check's frame and hash,
-   pads. */
+   version, then runs of (length, pad) that add up to the pad count. */
 size_t recomp_netplay_encode(const RecompNetplay *net, const RecompRollbackSession *s,
     int32_t advantage, uint8_t *packet)
 {
@@ -48,16 +51,31 @@ size_t recomp_netplay_encode(const RecompNetplay *net, const RecompRollbackSessi
     put32(packet + 8, s->remote_count);
     put32(packet + 12, (uint32_t)advantage);
     put32(packet + 16, first);
-    packet[20] = (uint8_t)count;
     const uint32_t newest = (net->check_count + RECOMP_NETPLAY_CHECKS - 1u) % RECOMP_NETPLAY_CHECKS;
     const bool checked = net->check_count != 0u;
     put32(packet + 21, checked ? net->check_frames[newest] : 0u);
     put32(packet + 25, checked ? (uint32_t)net->check_hashes[newest] : 0u);
     put32(packet + 29, checked ? (uint32_t)(net->check_hashes[newest] >> 32) : 0u);
-    for (uint32_t i = 0u; i < count; ++i)
-        put_pad(packet + RECOMP_NETPLAY_HEADER_BYTES + i * RECOMP_NETPLAY_PAD_BYTES,
-            &s->local[(first + i) % RECOMP_ROLLBACK_HISTORY]);
-    return RECOMP_NETPLAY_HEADER_BYTES + count * RECOMP_NETPLAY_PAD_BYTES;
+    packet[33] = NETPLAY_VERSION;
+    size_t size = RECOMP_NETPLAY_HEADER_BYTES;
+    uint32_t written = 0u;
+    while (written < count && size + RECOMP_NETPLAY_RUN_BYTES <= RECOMP_NETPLAY_MAX_PACKET) {
+        uint8_t *run = packet + size;
+        put_pad(run + 1, &s->local[(first + written) % RECOMP_ROLLBACK_HISTORY]);
+        uint32_t length = 1u;
+        while (written + length < count) {
+            uint8_t next[RECOMP_NETPLAY_PAD_BYTES];
+            put_pad(next, &s->local[(first + written + length) % RECOMP_ROLLBACK_HISTORY]);
+            if (memcmp(next, run + 1, sizeof next) != 0) break;
+            ++length;
+        }
+        run[0] = (uint8_t)length;
+        written += length;
+        size += RECOMP_NETPLAY_RUN_BYTES;
+    }
+    /* A packet that is full ends the pads here; the next one repeats the rest. */
+    packet[20] = (uint8_t)written;
+    return size;
 }
 
 bool recomp_netplay_decode(RecompNetplay *net, RecompRollbackSession *s,
@@ -67,28 +85,45 @@ bool recomp_netplay_decode(RecompNetplay *net, RecompRollbackSession *s,
         net->peer_left = true;
         return true;
     }
-    if (size < RECOMP_NETPLAY_HEADER_BYTES || get32(packet) != MAGIC) return false;
-    const uint32_t count = packet[20];
-    if (count > RECOMP_NETPLAY_MAX_PADS ||
-        size != RECOMP_NETPLAY_HEADER_BYTES + count * RECOMP_NETPLAY_PAD_BYTES)
+    if (size == 4u && get32(packet) == ENDED_MAGIC) {
+        net->peer_ended = true;
+        return true;
+    }
+    if (size < RECOMP_NETPLAY_HEADER_BYTES || size > RECOMP_NETPLAY_MAX_PACKET || get32(packet) != MAGIC)
         return false;
+    const uint32_t count = packet[20];
+    if (packet[33] != NETPLAY_VERSION || count > RECOMP_NETPLAY_MAX_PADS) return false;
+    /* The runs must add up to the count and fill the packet exactly. */
+    size_t at = RECOMP_NETPLAY_HEADER_BYTES;
+    for (uint32_t decoded = 0u; decoded < count; at += RECOMP_NETPLAY_RUN_BYTES) {
+        if (size - at < RECOMP_NETPLAY_RUN_BYTES || packet[at] == 0u || packet[at] > count - decoded)
+            return false;
+        decoded += packet[at];
+    }
+    if (at != size) return false;
     const uint32_t ack = get32(packet + 8);
     if (ack > s->local_count) return false;
     const uint32_t first = get32(packet + 16);
     const uint32_t frame = get32(packet + 4);
     const int32_t advantage = (int32_t)get32(packet + 12);
+    if (!net->peer_seen) net->contact_ms = netplay_now_ms();
     if (!net->peer_seen || frame > net->peer_frame)
         net->peer_samples[net->peer_count++ % RECOMP_NETPLAY_SYNC_FRAMES] = advantage;
     /* Packets can arrive out of order; only newer state moves forward. */
-    if (!net->peer_seen || frame >= net->peer_frame) {
-        net->peer_frame = frame;
-        net->peer_advantage = advantage;
-    }
+    if (!net->peer_seen || frame >= net->peer_frame) net->peer_frame = frame;
     if (ack > net->peer_ack) {
         /* The newest pad the peer holds was sent once, when it was stamped. */
-        if (ack <= net->pads_stamped && ack + RECOMP_NETPLAY_MAX_PADS > net->pads_stamped) {
-            const uint64_t sample = netplay_now_ms() - net->pad_sent_ms[(ack - 1u) % RECOMP_NETPLAY_MAX_PADS];
-            net->rtt_ms = net->rtt_known ? (uint32_t)((net->rtt_ms * 7u + sample) / 8u) : (uint32_t)sample;
+        const uint64_t sent = net->pad_sent_ms[(ack - 1u) % RECOMP_NETPLAY_MAX_PADS];
+        if (ack <= net->pads_stamped && ack + RECOMP_NETPLAY_MAX_PADS > net->pads_stamped &&
+            sent >= net->contact_ms) {
+            const uint64_t sample = netplay_now_ms() - sent;
+            if (net->rtt_known) {
+                const uint64_t diff = sample > net->rtt_ms ? sample - net->rtt_ms : net->rtt_ms - sample;
+                net->rtt_jitter_ms = (uint32_t)(((uint64_t)net->rtt_jitter_ms * 7u + diff) / 8u);
+            } else {
+                net->rtt_jitter_ms = 0u;
+            }
+            net->rtt_ms = net->rtt_known ? (uint32_t)(((uint64_t)net->rtt_ms * 7u + sample) / 8u) : (uint32_t)sample;
             net->rtt_known = true;
         }
         net->peer_ack = ack;
@@ -99,93 +134,24 @@ bool recomp_netplay_decode(RecompNetplay *net, RecompRollbackSession *s,
         net->peer_check_frame = check_frame;
         net->peer_check_hash = get32(packet + 25) | (uint64_t)get32(packet + 29) << 32;
     }
-    for (uint32_t i = 0u; i < count; ++i) {
-        const uint32_t frame = first + i;
-        if (frame < s->remote_count) continue;
-        if (frame > s->remote_count) break;
+    uint32_t i = 0u;
+    for (at = RECOMP_NETPLAY_HEADER_BYTES; i < count; at += RECOMP_NETPLAY_RUN_BYTES) {
         RecompInputGamepad pad;
-        get_pad(packet + RECOMP_NETPLAY_HEADER_BYTES + i * RECOMP_NETPLAY_PAD_BYTES, &pad);
-        if (!recomp_rollback_add_remote(s, &pad)) break;
+        get_pad(packet + at + 1, &pad);
+        for (const uint32_t end = i + packet[at]; i < end; ++i) {
+            const uint32_t pad_frame = first + i;
+            if (pad_frame < s->remote_count) continue;
+            if (pad_frame > s->remote_count || !recomp_rollback_add_remote(s, &pad)) return true;
+        }
     }
     return true;
-}
-
-/* Layout: magic, version, kind, digest, delay, flags, the sender's profile size. */
-static size_t encode_lobby(uint8_t kind, const RecompNetplayLobby *lobby, uint32_t profile_size,
-    uint8_t *out)
-{
-    put32(out, LOBBY_MAGIC);
-    out[4] = LOBBY_VERSION;
-    out[5] = kind;
-    memcpy(out + 6, lobby->digest, RECOMP_NETPLAY_DIGEST_BYTES);
-    out[6u + RECOMP_NETPLAY_DIGEST_BYTES] = lobby->delay;
-    out[7u + RECOMP_NETPLAY_DIGEST_BYTES] = lobby->flags;
-    put32(out + 8u + RECOMP_NETPLAY_DIGEST_BYTES, profile_size);
-    return LOBBY_BYTES;
-}
-
-/* The packet's kind, or 0 when it is not a lobby packet of this version. */
-static uint8_t decode_lobby(const uint8_t *in, size_t size, RecompNetplayLobby *lobby,
-    uint32_t *profile_size)
-{
-    if (size != LOBBY_BYTES || get32(in) != LOBBY_MAGIC || in[4] != LOBBY_VERSION) return 0u;
-    memcpy(lobby->digest, in + 6, RECOMP_NETPLAY_DIGEST_BYTES);
-    lobby->delay = in[6u + RECOMP_NETPLAY_DIGEST_BYTES];
-    lobby->flags = in[7u + RECOMP_NETPLAY_DIGEST_BYTES];
-    *profile_size = get32(in + 8u + RECOMP_NETPLAY_DIGEST_BYTES);
-    return in[5];
-}
-
-/* A request or chunk: magic, version, kind, chunk index, then a chunk's bytes. */
-static size_t encode_part(uint8_t kind, uint32_t index, uint8_t *out)
-{
-    put32(out, LOBBY_MAGIC);
-    out[4] = LOBBY_VERSION;
-    out[5] = kind;
-    put32(out + 6, index);
-    return PART_HEADER;
-}
-
-static bool decode_part(const uint8_t *in, size_t size, uint8_t kind, uint32_t *index)
-{
-    if (size < PART_HEADER || get32(in) != LOBBY_MAGIC || in[4] != LOBBY_VERSION || in[5] != kind)
-        return false;
-    *index = get32(in + 6);
-    return true;
-}
-
-static uint32_t chunk_count(uint32_t size) { return (size + CHUNK_BYTES - 1u) / CHUNK_BYTES; }
-
-static uint32_t chunk_size(uint32_t size, uint32_t index)
-{
-    const uint32_t left = size - index * CHUNK_BYTES;
-    return left < CHUNK_BYTES ? left : CHUNK_BYTES;
-}
-
-static bool random_bytes(uint8_t *out, size_t size)
-{
-#ifdef _WIN32
-    for (size_t i = 0u; i < size; ++i) {
-        unsigned int value;
-        if (rand_s(&value) != 0) return false;
-        out[i] = (uint8_t)value;
-    }
-    return true;
-#else
-    FILE *source = fopen("/dev/urandom", "rb");
-    const bool read = source != NULL && fread(out, 1u, size, source) == size;
-    if (source != NULL) fclose(source);
-    return read;
-#endif
 }
 
 static bool open_socket(RecompNetplay *net, uint16_t local_port)
 {
     memset(net, 0, sizeof *net);
     net->socket = (uintptr_t)INVALID_SOCKET;
-    if (!random_bytes(net->match.nonce, sizeof net->match.nonce) ||
-        !random_bytes((uint8_t *)&net->match.clock_key, sizeof net->match.clock_key))
-        return false;
+    if (!recomp_platform_random_bytes(net->match.nonce, sizeof net->match.nonce)) return false;
 #ifdef _WIN32
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
@@ -211,28 +177,30 @@ static bool open_socket(RecompNetplay *net, uint16_t local_port)
     return true;
 }
 
-static bool resolve(const char *host, uint32_t *address)
+bool recomp_netplay_resolve(const char *host, uint32_t *address)
 {
     struct addrinfo hints, *found = NULL;
+#ifdef _WIN32
+    WSADATA data; /* its caller's thread may run before any socket is open */
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+#endif
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
-    if (getaddrinfo(host, NULL, &hints, &found) != 0 || found == NULL) return false;
-    *address = ((const struct sockaddr_in *)(const void *)found->ai_addr)->sin_addr.s_addr;
-    freeaddrinfo(found);
-    return true;
+    const bool ok = getaddrinfo(host, NULL, &hints, &found) == 0 && found != NULL;
+    if (ok) {
+        *address = ((const struct sockaddr_in *)(const void *)found->ai_addr)->sin_addr.s_addr;
+        freeaddrinfo(found);
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return ok;
 }
 
-bool recomp_netplay_open(RecompNetplay *net, uint16_t local_port,
-    const char *peer_host, uint16_t peer_port)
+bool recomp_netplay_listen(RecompNetplay *net, uint16_t port)
 {
-    if (!open_socket(net, local_port)) return false;
-    if (!resolve(peer_host, &net->peer_address)) {
-        recomp_netplay_close(net);
-        return false;
-    }
-    net->peer_port = htons(peer_port);
-    return true;
+    return open_socket(net, port);
 }
 
 void recomp_netplay_close(RecompNetplay *net)
@@ -241,48 +209,15 @@ void recomp_netplay_close(RecompNetplay *net)
     net->socket = (uintptr_t)INVALID_SOCKET;
 }
 
-bool recomp_netplay_listen(RecompNetplay *net, uint16_t port)
+void recomp_netplay_reset_session(RecompNetplay *net)
 {
-    return open_socket(net, port);
+    const RecompNetplay kept = *net;
+    memset(net, 0, sizeof *net);
+    net->socket = kept.socket;
+    net->peer_address = kept.peer_address;
+    net->peer_port = kept.peer_port;
+    net->match = kept.match;
 }
-
-bool recomp_netplay_route_address(char *text, size_t size)
-{
-#ifdef _WIN32
-    WSADATA data;
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
-#endif
-    const SOCKET handle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (handle == INVALID_SOCKET) return false;
-    /* Connecting a UDP socket sends nothing; it only picks the route. */
-    struct sockaddr_in remote, local;
-    memset(&remote, 0, sizeof remote);
-    remote.sin_family = AF_INET;
-    remote.sin_port = htons(53);
-    remote.sin_addr.s_addr = htonl(0x08080808u);
-    SocketLength length = sizeof local;
-    const bool found = connect(handle, (const struct sockaddr *)&remote, sizeof remote) == 0 &&
-        getsockname(handle, (struct sockaddr *)&local, &length) == 0 &&
-        inet_ntop(AF_INET, &local.sin_addr, text, (SocketLength)size) != NULL;
-    closesocket(handle);
-    return found;
-}
-
-/* The matchmaker's packets (tools/matchmaker.py): "D2MM", version, kind,
-   the client socket's nonce, then for HOST, JOIN, LEAVE and RELAY the
-   server's cookie, then a body whose numbers are big endian. */
-static const uint8_t MATCH_MAGIC[4] = {'D', '2', 'M', 'M'};
-enum {
-    MATCH_VERSION = 2u,
-    MATCH_HOST = 1u, MATCH_HOSTED, MATCH_LIST, MATCH_ROOMS, MATCH_JOIN, MATCH_PEER, MATCH_GONE, MATCH_LEAVE,
-    MATCH_RELAY, MATCH_COOKIE,
-    MATCH_HEADER = 6u,
-    MATCH_BODY = MATCH_HEADER + RECOMP_NETPLAY_TOKEN_BYTES, /* after the nonce */
-    MATCH_ASKED = MATCH_BODY + RECOMP_NETPLAY_TOKEN_BYTES,  /* after the cookie */
-    MATCH_LIST_BYTES = 512u, /* a list request is padded, so its answer is never larger */
-    MATCH_ENTRY = 42u, /* ends with the host's round trip to the server */
-    MATCH_PEER_BYTES = MATCH_BODY + 6u + 6u + 1u + RECOMP_NETPLAY_NAME_BYTES,
-};
 
 void netplay_send_raw(const RecompNetplay *net, uint32_t address, uint16_t port,
     const uint8_t *packet, size_t size)
@@ -297,189 +232,95 @@ void netplay_send_raw(const RecompNetplay *net, uint32_t address, uint16_t port,
         (const struct sockaddr *)&peer, sizeof peer);
 }
 
-/* Writes a packet's start and returns where its body goes. */
-static uint8_t *match_header(const RecompNetplay *net, uint8_t *out, uint8_t kind)
+/* Sessions whose packets belong to another owner's socket: a Live fight's,
+   which live_transport.c routes to the opponent (see netplay_wire.h). */
+enum { ROUTED_SESSIONS = 4u };
+static struct {
+    RecompNetplay *net;
+    RecompNetplayRoute route;
+} routes[ROUTED_SESSIONS];
+
+static const RecompNetplayRoute *route_of(const RecompNetplay *net)
 {
-    memcpy(out, MATCH_MAGIC, sizeof MATCH_MAGIC);
-    out[4] = MATCH_VERSION;
-    out[5] = kind;
-    memcpy(out + MATCH_HEADER, net->match.nonce, RECOMP_NETPLAY_TOKEN_BYTES);
-    if (kind == MATCH_LIST) return out + MATCH_BODY;
-    memcpy(out + MATCH_BODY, net->match.cookie, RECOMP_NETPLAY_TOKEN_BYTES);
-    return out + MATCH_ASKED;
+    for (unsigned i = 0u; i < ROUTED_SESSIONS; ++i)
+        if (routes[i].net == net) return &routes[i].route;
+    return NULL;
 }
 
-/* A relaying socket reaches its peer through the matchmaker, which knows
-   where to forward. */
-void netplay_send_to(const RecompNetplay *net, uint32_t address, uint16_t port,
-    const uint8_t *packet, size_t size)
+bool netplay_set_route(RecompNetplay *net, const RecompNetplayRoute *route)
 {
-    uint8_t wrapped[MATCH_ASKED + RECOMP_NETPLAY_MAX_PACKET];
-    if (net->match.relay && address == net->peer_address && port == net->peer_port &&
-        size <= RECOMP_NETPLAY_MAX_PACKET) {
-        memcpy(match_header(net, wrapped, MATCH_RELAY), packet, size);
-        netplay_send_raw(net, net->match.server_address, net->match.server_port, wrapped, MATCH_ASKED + size);
-        return;
+    for (unsigned i = 0u; i < ROUTED_SESSIONS; ++i) {
+        if (routes[i].net != net) continue;
+        if (route == NULL)
+            routes[i].net = NULL;
+        else
+            routes[i].route = *route;
+        return true;
     }
-    netplay_send_raw(net, address, port, packet, size);
+    if (route == NULL) return true;
+    for (unsigned i = 0u; i < ROUTED_SESSIONS; ++i) {
+        if (routes[i].net != NULL) continue;
+        routes[i].net = net;
+        routes[i].route = *route;
+        return true;
+    }
+    return false;
+}
+
+/* A session packet: through the route's owner when Live bound one, else
+   straight to the peer this socket holds. */
+static void send_session(const RecompNetplay *net, const uint8_t *packet, size_t size)
+{
+    const RecompNetplayRoute *route = route_of(net);
+    if (route != NULL)
+        route->send(net, packet, size);
+    else
+        netplay_send_raw(net, net->peer_address, net->peer_port, packet, size);
 }
 
 void recomp_netplay_send(RecompNetplay *net, const RecompRollbackSession *s, int32_t advantage)
 {
     uint8_t packet[RECOMP_NETPLAY_MAX_PACKET];
+    const size_t size = recomp_netplay_encode(net, s, advantage, packet);
+    const uint32_t sent_end = get32(packet + 16) + packet[20];
     const uint64_t now = netplay_now_ms();
-    for (; net->pads_stamped < s->local_count; ++net->pads_stamped)
+    for (; net->pads_stamped < sent_end; ++net->pads_stamped)
         net->pad_sent_ms[net->pads_stamped % RECOMP_NETPLAY_MAX_PADS] = now;
-    netplay_send_to(net, net->peer_address, net->peer_port, packet,
-        recomp_netplay_encode(net, s, advantage, packet));
+    send_session(net, packet, size);
 }
 
-void recomp_netplay_send_goodbye(const RecompNetplay *net)
+void recomp_netplay_send_goodbye(const RecompNetplay *net, bool leaving)
 {
     uint8_t packet[4];
-    put32(packet, GOODBYE_MAGIC);
-    for (int i = 0; i < 3; ++i) netplay_send_to(net, net->peer_address, net->peer_port, packet, sizeof packet);
+    put32(packet, leaving ? GOODBYE_MAGIC : ENDED_MAGIC);
+    for (int i = 0; i < 3; ++i) send_session(net, packet, sizeof packet);
 }
 
-static uint32_t get32be(const uint8_t *in)
-{
-    return (uint32_t)in[0] << 24 | (uint32_t)in[1] << 16 | (uint32_t)in[2] << 8 | in[3];
-}
-
-void netplay_relay_on(RecompNetplay *net, const char *why)
-{
-    RecompNetplayMatch *m = &net->match;
-    if (m->relay) return;
-    m->relay = true;
-    m->punching = false;
-    /* Without an endpoint the server's own stands for the peer; wrapped packets ignore it. */
-    if (net->peer_port == 0u) {
-        net->peer_address = m->server_address;
-        net->peer_port = m->server_port;
-    }
-    fprintf(stderr, "recomp netplay: %s; relaying through the matchmaker\n", why);
-}
-
-static void match_answer(RecompNetplay *net, const uint8_t *packet, size_t size)
-{
-    RecompNetplayMatch *m = &net->match;
-    if (packet[5] == MATCH_HOSTED && size == MATCH_BODY + 10u) {
-        const uint32_t id = get32be(packet + MATCH_BODY);
-        if (id != m->room_id) fprintf(stderr, "recomp netplay: listed on the matchmaker as room %u\n", id);
-        m->room_id = id;
-        if (m->host_sent_ms != 0u) {
-            const uint64_t rtt = netplay_now_ms() - m->host_sent_ms;
-            m->host_rtt_ms = (uint16_t)(rtt == 0u ? 1u : rtt > 65535u ? 65535u : rtt); /* 0 means unknown */
-            m->host_sent_ms = 0u;
-        }
-    } else if (packet[5] == MATCH_ROOMS && m->list_sent_ms != 0u && size >= MATCH_BODY + 1u &&
-        packet[MATCH_BODY] <= RECOMP_NETPLAY_LISTED_ROOMS) {
-        const uint32_t count = packet[MATCH_BODY];
-        if (size != MATCH_BODY + 1u + count * MATCH_ENTRY) return;
-        const uint64_t rtt = netplay_now_ms() - m->list_sent_ms;
-        m->list_sent_ms = 0u;
-        m->room_count = count;
-        for (uint32_t i = 0u; i < m->room_count; ++i) {
-            const uint8_t *at = packet + MATCH_BODY + 1u + i * MATCH_ENTRY;
-            RecompNetplayListedRoom *room = &m->rooms[i];
-            const size_t length = at[7] < RECOMP_NETPLAY_NAME_BYTES ? at[7] : RECOMP_NETPLAY_NAME_BYTES;
-            memset(room, 0, sizeof *room);
-            room->id = get32be(at);
-            room->age_s = (uint32_t)at[4] << 8 | at[5];
-            room->delay = at[6];
-            memcpy(room->name, at + 8u, length);
-            room->name[length] = '\0';
-            const uint32_t host_rtt = (uint32_t)at[MATCH_ENTRY - 2u] << 8 | at[MATCH_ENTRY - 1u];
-            room->pinged = host_rtt != 0u;
-            room->ping_ms = room->pinged ? (uint32_t)rtt + host_rtt : 0u;
-        }
-        m->listed = true;
-    } else if (packet[5] == MATCH_GONE) {
-        m->gone = true;
-    } else if (packet[5] == MATCH_COOKIE && size == MATCH_BODY + RECOMP_NETPLAY_TOKEN_BYTES) {
-        memcpy(m->cookie, packet + MATCH_BODY, sizeof m->cookie);
-        /* The server dropped a recent ask for want of this cookie, or took it and sent a newer one. */
-        if (m->asked_size != 0u && netplay_now_ms() - m->asked_ms < 2000u) {
-            memcpy(m->asked + MATCH_BODY, m->cookie, sizeof m->cookie);
-            netplay_send_raw(net, m->server_address, m->server_port, m->asked, m->asked_size);
-        }
-        m->asked_size = 0u; /* once */
-    } else if (packet[5] == MATCH_PEER && size == MATCH_PEER_BYTES) {
-        if (m->busy) return;
-        uint32_t address[2];
-        uint16_t port[2];
-        for (unsigned i = 0u; i < 2u; ++i) {
-            memcpy(&address[i], packet + MATCH_BODY + 6u * i, 4u);
-            memcpy(&port[i], packet + MATCH_BODY + 6u * i + 4u, 2u);
-        }
-        /* The server says it again for a repeated join; the pair is already met. */
-        if (m->met && memcmp(address, m->candidate_address, sizeof address) == 0 &&
-            memcmp(port, m->candidate_port, sizeof port) == 0)
-            return;
-        memcpy(m->candidate_address, address, sizeof address);
-        memcpy(m->candidate_port, port, sizeof port);
-        m->met = true;
-        m->relay = false;
-        const unsigned first = port[0] != 0u ? 0u : 1u;
-        if (port[first] == 0u) {
-            net->peer_port = 0u;
-            netplay_relay_on(net, "matched without endpoints");
-            return;
-        }
-        net->peer_address = address[first];
-        net->peer_port = port[first];
-        m->punching = true;
-        m->punch_ms = netplay_now_ms();
-        /* No addresses here or below: players paste this log into public issues. */
-        fprintf(stderr, "recomp netplay: matched; punching to the other player\n");
-    }
-}
-
-/* The next queued packet's size, or -1 when none is left. The matchmaker's
-   answers are recorded in net->match on the way, and a relayed packet comes
-   out unwrapped, from the peer. */
+/* The next queued packet's size, or -1 when none is left. A routed session
+   asks its owner's queue; otherwise the socket's own datagrams arrive here. */
 int netplay_receive_from(RecompNetplay *net, uint8_t *packet, size_t capacity,
     struct sockaddr_in *from)
 {
-    uint8_t raw[MATCH_BODY + RECOMP_NETPLAY_MAX_PACKET + 1u];
+    const RecompNetplayRoute *route = route_of(net);
+    if (route != NULL) return route->receive(net, packet, capacity, from);
+    uint8_t raw[RECOMP_NETPLAY_MAX_PACKET + 1u];
     for (;;) {
         SocketLength from_size = sizeof *from;
-        const int size = (int)recvfrom((SOCKET)net->socket, (char *)raw, (int)sizeof raw, 0,
+        int size = (int)recvfrom((SOCKET)net->socket, (char *)raw, (int)sizeof raw, 0,
             (struct sockaddr *)from, &from_size);
         /* Windows reports an ICMP port-unreachable from an earlier send as a
-           failed receive; it is not fatal before the peer has bound its port. */
+           failed receive, and a datagram longer than any packet here as a
+           failure where others cut it. */
         if (size < 0) {
 #ifdef _WIN32
-            /* Nor is a datagram longer than any packet here, which Windows fails where others cut it. */
             if (WSAGetLastError() == WSAECONNRESET || WSAGetLastError() == WSAEMSGSIZE) continue;
 #endif
             return -1;
         }
         if (from->sin_family != AF_INET) continue;
-        const uint8_t *body = raw;
-        size_t length = (size_t)size;
-        RecompNetplayMatch *m = &net->match;
-        if (m->server_port != 0u && from->sin_addr.s_addr == m->server_address && from->sin_port == m->server_port) {
-            /* Anyone can send from the server's address; only the server knows this socket's nonce. */
-            if (length < MATCH_BODY || memcmp(raw, MATCH_MAGIC, sizeof MATCH_MAGIC) != 0 || raw[4] != MATCH_VERSION ||
-                memcmp(raw + MATCH_HEADER, m->nonce, RECOMP_NETPLAY_TOKEN_BYTES) != 0)
-                continue;
-            if (raw[5] != MATCH_RELAY) {
-                match_answer(net, raw, length);
-                continue;
-            }
-            /* The peer proved its own address, so the server relays for someone it paired here since. */
-            if (m->direct) continue;
-            /* The other side gave up on a direct path, so this one follows. */
-            netplay_relay_on(net, "the other player relays");
-            from->sin_addr.s_addr = net->peer_address;
-            from->sin_port = net->peer_port;
-            body += MATCH_BODY;
-            length -= MATCH_BODY;
-        }
-        if (length > capacity) length = capacity;
-        memcpy(packet, body, length);
-        return (int)length;
+        if ((size_t)size > capacity) size = (int)capacity;
+        memcpy(packet, raw, (size_t)size);
+        return size;
     }
 }
 
@@ -490,10 +331,12 @@ bool netplay_from_peer(const RecompNetplay *net, const struct sockaddr_in *from)
 
 uint64_t netplay_now_ms(void)
 {
-    /* Monotonic, so a system clock change cannot end a lobby or stall its retries. */
+    /* Monotonic, so a system clock change cannot end a session or stall its retries. */
 #ifdef _WIN32
-    LARGE_INTEGER frequency, counter;
-    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) return 0u;
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER counter;
+    if (frequency.QuadPart == 0 && !QueryPerformanceFrequency(&frequency)) return 0u;
+    if (frequency.QuadPart <= 0) return 0u;
     QueryPerformanceCounter(&counter);
     return (uint64_t)(counter.QuadPart / frequency.QuadPart * 1000 +
         counter.QuadPart % frequency.QuadPart * 1000 / frequency.QuadPart);
@@ -502,306 +345,6 @@ uint64_t netplay_now_ms(void)
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0u;
     return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
 #endif
-}
-
-bool recomp_netplay_match_server(RecompNetplay *net, const char *host, uint16_t port)
-{
-    if (port == 0u || !resolve(host, &net->match.server_address)) return false;
-    net->match.server_port = htons(port);
-    return true;
-}
-
-static void send_match(RecompNetplay *net, const uint8_t *packet, size_t size)
-{
-    RecompNetplayMatch *m = &net->match;
-    if (m->server_port == 0u) return;
-    netplay_send_raw(net, m->server_address, m->server_port, packet, size);
-    if (packet[5] != MATCH_LIST && size <= sizeof m->asked) {
-        memcpy(m->asked, packet, size);
-        m->asked_size = size;
-        m->asked_ms = netplay_now_ms();
-    }
-}
-
-/* Name length and name, zero padded. */
-static uint8_t *put_name(uint8_t *out, const char *name)
-{
-    const size_t length = strlen(name);
-    out[0] = (uint8_t)(length < RECOMP_NETPLAY_NAME_BYTES ? length : RECOMP_NETPLAY_NAME_BYTES);
-    memset(out + 1u, 0, RECOMP_NETPLAY_NAME_BYTES);
-    memcpy(out + 1u, name, out[0]);
-    return out + 1u + RECOMP_NETPLAY_NAME_BYTES;
-}
-
-/* This computer's LAN address and the socket's port, for players behind the same router. */
-static void put_lan(const RecompNetplay *net, uint8_t *out)
-{
-    memset(out, 0, 6u);
-    char text[INET_ADDRSTRLEN];
-    struct sockaddr_in local;
-    SocketLength length = sizeof local;
-    if (!recomp_netplay_route_address(text, sizeof text) ||
-        getsockname((SOCKET)net->socket, (struct sockaddr *)&local, &length) != 0 ||
-        inet_pton(AF_INET, text, out) != 1)
-        return;
-    memcpy(out + 4u, &local.sin_port, 2u);
-}
-
-void recomp_netplay_match_host(RecompNetplay *net, const char *digest, uint8_t delay, bool open,
-    const char *name)
-{
-    uint8_t packet[MATCH_ASKED + RECOMP_NETPLAY_DIGEST_BYTES + 2u + 1u + RECOMP_NETPLAY_NAME_BYTES + 6u + 2u];
-    uint8_t *at = match_header(net, packet, MATCH_HOST);
-    memcpy(at, digest, RECOMP_NETPLAY_DIGEST_BYTES);
-    at += RECOMP_NETPLAY_DIGEST_BYTES;
-    at[0] = delay;
-    at[1] = open ? 1u : 0u;
-    at = put_name(at + 2u, name);
-    put_lan(net, at);
-    at[6] = (uint8_t)(net->match.host_rtt_ms >> 8);
-    at[7] = (uint8_t)net->match.host_rtt_ms;
-    net->match.host_sent_ms = netplay_now_ms();
-    send_match(net, packet, sizeof packet);
-}
-
-void recomp_netplay_match_list(RecompNetplay *net, const char *digest)
-{
-    uint8_t packet[MATCH_LIST_BYTES];
-    memset(packet, 0, sizeof packet);
-    memcpy(match_header(net, packet, MATCH_LIST), digest, RECOMP_NETPLAY_DIGEST_BYTES);
-    net->match.list_sent_ms = netplay_now_ms();
-    send_match(net, packet, sizeof packet);
-}
-
-void recomp_netplay_match_join(RecompNetplay *net, uint32_t room_id, const char *digest, const char *name)
-{
-    uint8_t packet[MATCH_ASKED + 4u + RECOMP_NETPLAY_DIGEST_BYTES + 1u + RECOMP_NETPLAY_NAME_BYTES + 6u];
-    uint8_t *at = match_header(net, packet, MATCH_JOIN);
-    for (unsigned i = 0u; i < 4u; ++i) at[i] = (uint8_t)(room_id >> (24u - 8u * i));
-    memcpy(at + 4u, digest, RECOMP_NETPLAY_DIGEST_BYTES);
-    put_lan(net, put_name(at + 4u + RECOMP_NETPLAY_DIGEST_BYTES, name));
-    send_match(net, packet, sizeof packet);
-}
-
-void recomp_netplay_match_leave(RecompNetplay *net)
-{
-    uint8_t packet[MATCH_ASKED];
-    (void)match_header(net, packet, MATCH_LEAVE);
-    send_match(net, packet, sizeof packet);
-    net->match.room_id = 0u;
-}
-
-void recomp_netplay_match_poll(RecompNetplay *net)
-{
-    uint8_t packet[RECOMP_NETPLAY_MAX_PACKET + 1u];
-    struct sockaddr_in from;
-    while (netplay_receive_from(net, packet, sizeof packet, &from) >= 0) {}
-}
-
-uint32_t recomp_netplay_suggested_delay(uint32_t rtt_ms)
-{
-    if (rtt_ms <= 20u) return 0u;
-    const uint32_t frames = rtt_ms / 33u + (rtt_ms % 33u != 0u);
-    return frames < RECOMP_ROLLBACK_WINDOW ? frames : RECOMP_ROLLBACK_WINDOW;
-}
-
-static void wait_readable(const RecompNetplay *net, unsigned milliseconds)
-{
-    fd_set readable;
-    FD_ZERO(&readable);
-    FD_SET((SOCKET)net->socket, &readable);
-    struct timeval timeout = {0, (long)milliseconds * 1000L};
-    (void)select((int)net->socket + 1, &readable, NULL, NULL, &timeout);
-}
-
-/* One direction each way: this side serves its profile in chunks on request
-   and fetches the peer's the same way. A request past the last chunk says
-   the asker holds them all; a session packet says the same, if every one of
-   those was lost. */
-typedef struct Transfer {
-    RecompNetplayProfiles *profiles;
-    uint32_t chunks, missing, asked; /* of the peer's profile */
-    uint64_t next_ask, next_serve;
-    uint64_t served; /* bytes of this side's profile sent */
-    uint32_t served_end; /* past the last chunk sent */
-    bool known, peer_done;
-    bool have[MAX_CHUNKS];
-} Transfer;
-
-static void transfer_start(Transfer *t, uint32_t size)
-{
-    t->profiles->theirs_size = size;
-    t->chunks = chunk_count(size);
-    t->known = true;
-    t->next_ask = 0u;
-}
-
-static void transfer_packet(RecompNetplay *net, Transfer *t, const uint8_t *packet, size_t size)
-{
-    const RecompNetplayProfiles *p = t->profiles;
-    uint32_t index;
-    if (decode_part(packet, size, LOBBY_REQUEST, &index)) {
-        const uint32_t mine = chunk_count(p->mine_size);
-        if (index >= mine) {
-            t->peer_done = true;
-            return;
-        }
-        /* A 10-byte request draws up to 16 KB. The next window goes out at
-           once, as an honest peer moves on; an earlier one, a retransmit or
-           a replay, waits 50 ms, and eight copies end it, far more than a
-           lossy link needs. */
-        const uint64_t now = netplay_now_ms();
-        if (t->served >= 8ull * p->mine_size || (index < t->served_end && now < t->next_serve)) return;
-        t->next_serve = now + 50u;
-        const uint32_t end = index + CHUNKS_PER_REQUEST < mine ? index + CHUNKS_PER_REQUEST : mine;
-        if (end > t->served_end) t->served_end = end; /* only forward, so a replayed window stays a replay */
-        uint8_t chunk[PART_HEADER + CHUNK_BYTES];
-        for (uint32_t i = index; i < mine && i < index + CHUNKS_PER_REQUEST; ++i) {
-            const uint32_t bytes = chunk_size(p->mine_size, i);
-            memcpy(chunk + encode_part(LOBBY_CHUNK, i, chunk), p->mine + i * CHUNK_BYTES, bytes);
-            netplay_send_to(net, net->peer_address, net->peer_port, chunk, PART_HEADER + bytes);
-            t->served += bytes;
-        }
-    } else if (t->known && decode_part(packet, size, LOBBY_CHUNK, &index) && index < t->chunks &&
-        size == PART_HEADER + chunk_size(p->theirs_size, index)) {
-        memcpy(p->theirs + index * CHUNK_BYTES, packet + PART_HEADER, size - PART_HEADER);
-        t->have[index] = true;
-    } else if (size >= 4u && get32(packet) == MAGIC) {
-        t->peer_done = true;
-    }
-}
-
-/* Asks for the first missing chunk once a burst has arrived or after a
-   loss, and repeats done until the peer has finished too. True once both
-   sides hold both profiles, after saying done once more in case the peer
-   finished before hearing it. */
-static bool transfer_tick(RecompNetplay *net, Transfer *t, uint64_t now)
-{
-    if (!t->known) return false;
-    while (t->missing < t->chunks && t->have[t->missing]) ++t->missing;
-    const bool done = t->missing == t->chunks && t->peer_done;
-    if (done || now >= t->next_ask || (t->missing < t->chunks && t->missing >= t->asked + CHUNKS_PER_REQUEST)) {
-        uint8_t request[PART_HEADER];
-        netplay_send_to(net, net->peer_address, net->peer_port, request,
-            encode_part(LOBBY_REQUEST, t->missing, request));
-        t->asked = t->missing;
-        t->next_ask = now + 100u;
-    }
-    return done;
-}
-
-static bool is_goodbye(const uint8_t *packet, int size)
-{
-    return size == 4 && get32(packet) == GOODBYE_MAGIC;
-}
-
-RecompNetplayLobbyResult recomp_netplay_host(RecompNetplay *net, const RecompNetplayLobby *lobby,
-    RecompNetplayProfiles *profiles, uint32_t timeout_ms, bool (*cancelled)(void))
-{
-    profiles->theirs_size = 0u;
-    const uint64_t deadline = netplay_now_ms() + timeout_ms;
-    Transfer t;
-    memset(&t, 0, sizeof t);
-    t.profiles = profiles;
-    uint8_t packet[RECOMP_NETPLAY_MAX_PACKET + 1u], welcome[LOBBY_BYTES];
-    const size_t welcome_size = encode_lobby(LOBBY_WELCOME, lobby, profiles->mine_size, welcome);
-    /* A room's socket arrives with its peer, so a forged hello from elsewhere cannot take the match. */
-    const bool had_peer = net->peer_port != 0u;
-    for (;;) {
-        struct sockaddr_in from;
-        int size;
-        while ((size = netplay_receive_from(net, packet, sizeof packet, &from)) >= 0) {
-            if ((t.known || had_peer) && !netplay_from_peer(net, &from)) continue;
-            if (t.known && is_goodbye(packet, size)) {
-                net->peer_left = true;
-                return RECOMP_NETPLAY_LOBBY_CANCELLED;
-            }
-            RecompNetplayLobby hello;
-            uint32_t theirs;
-            if (decode_lobby(packet, (size_t)size, &hello, &theirs) == LOBBY_HELLO) {
-                if (t.known) {
-                    netplay_send_to(net, from.sin_addr.s_addr, from.sin_port, welcome, welcome_size);
-                    continue;
-                }
-                if (theirs > RECOMP_NETPLAY_MAX_PROFILE) continue;
-                netplay_send_to(net, from.sin_addr.s_addr, from.sin_port, welcome, welcome_size);
-                // Keep waiting, so a stray hello cannot end the lobby; the welcome tells that joiner.
-                if (memcmp(hello.digest, lobby->digest, RECOMP_NETPLAY_DIGEST_BYTES) != 0) {
-                    fprintf(stderr, "recomp netplay: refused a player who runs a different build; still waiting\n");
-                    continue;
-                }
-                net->peer_address = from.sin_addr.s_addr;
-                net->peer_port = from.sin_port;
-                transfer_start(&t, theirs);
-            } else if (t.known) {
-                transfer_packet(net, &t, packet, (size_t)size);
-            }
-        }
-        const uint64_t now = netplay_now_ms();
-        if (transfer_tick(net, &t, now)) return RECOMP_NETPLAY_LOBBY_OK;
-        if (now >= deadline) {
-            profiles->theirs_size = 0u;
-            return RECOMP_NETPLAY_LOBBY_TIMEOUT;
-        }
-        if (cancelled != NULL && cancelled()) {
-            if (t.known) recomp_netplay_send_goodbye(net);
-            profiles->theirs_size = 0u;
-            return RECOMP_NETPLAY_LOBBY_CANCELLED;
-        }
-        wait_readable(net, 20u);
-    }
-}
-
-RecompNetplayLobbyResult recomp_netplay_join(RecompNetplay *net, RecompNetplayLobby *lobby,
-    RecompNetplayProfiles *profiles, uint32_t timeout_ms, bool (*cancelled)(void))
-{
-    profiles->theirs_size = 0u;
-    const uint64_t deadline = netplay_now_ms() + timeout_ms;
-    Transfer t;
-    memset(&t, 0, sizeof t);
-    t.profiles = profiles;
-    uint64_t next_hello = 0u;
-    uint8_t packet[RECOMP_NETPLAY_MAX_PACKET + 1u], hello[LOBBY_BYTES];
-    const size_t hello_size = encode_lobby(LOBBY_HELLO, lobby, profiles->mine_size, hello);
-    for (;;) {
-        struct sockaddr_in from;
-        int size;
-        while ((size = netplay_receive_from(net, packet, sizeof packet, &from)) >= 0) {
-            if (!netplay_from_peer(net, &from)) continue;
-            if (is_goodbye(packet, size)) {
-                net->peer_left = true;
-                return RECOMP_NETPLAY_LOBBY_CANCELLED;
-            }
-            RecompNetplayLobby welcome;
-            uint32_t theirs;
-            if (!t.known && decode_lobby(packet, (size_t)size, &welcome, &theirs) == LOBBY_WELCOME) {
-                if (memcmp(welcome.digest, lobby->digest, RECOMP_NETPLAY_DIGEST_BYTES) != 0)
-                    return RECOMP_NETPLAY_LOBBY_MISMATCH;
-                if (theirs > RECOMP_NETPLAY_MAX_PROFILE) continue;
-                lobby->delay = welcome.delay;
-                lobby->flags = welcome.flags;
-                transfer_start(&t, theirs);
-            } else if (t.known) {
-                transfer_packet(net, &t, packet, (size_t)size);
-            }
-        }
-        const uint64_t now = netplay_now_ms();
-        if (!t.known && now >= next_hello) {
-            netplay_send_to(net, net->peer_address, net->peer_port, hello, hello_size);
-            next_hello = now + 100u;
-        }
-        if (transfer_tick(net, &t, now)) return RECOMP_NETPLAY_LOBBY_OK;
-        if (now >= deadline) {
-            profiles->theirs_size = 0u;
-            return RECOMP_NETPLAY_LOBBY_TIMEOUT;
-        }
-        if (cancelled != NULL && cancelled()) {
-            recomp_netplay_send_goodbye(net);
-            profiles->theirs_size = 0u;
-            return RECOMP_NETPLAY_LOBBY_CANCELLED;
-        }
-        wait_readable(net, 20u);
-    }
 }
 
 void recomp_netplay_receive(RecompNetplay *net, RecompRollbackSession *s)
@@ -828,9 +371,117 @@ uint32_t recomp_netplay_wait_frames(RecompNetplay *net, int32_t advantage)
     /* Half the averaged difference, rounded to the nearest frame. */
     const int32_t wait = (difference + (int32_t)N) / (int32_t)(2u * N);
     if (wait <= 0) return 0u;
-    /* The peer needs a round trip to report the new advantage. */
-    net->cooldown = RECOMP_NETPLAY_SYNC_FRAMES;
-    return wait > (int32_t)RECOMP_ROLLBACK_WINDOW ? RECOMP_ROLLBACK_WINDOW : (uint32_t)wait;
+    const uint32_t frames = wait > (int32_t)RECOMP_ROLLBACK_WINDOW ? RECOMP_ROLLBACK_WINDOW : (uint32_t)wait;
+    /* The wait is spread over the frames that follow, and the peer then needs
+       a round trip to report the new advantage. */
+    net->cooldown = RECOMP_NETPLAY_SYNC_FRAMES + frames * RECOMP_NETPLAY_SLEW_FRAMES;
+    return frames;
+}
+
+uint64_t recomp_netplay_slew_step(uint64_t *slew, uint32_t wait, uint64_t interval)
+{
+    /* A quarter frame rounded up, so the step never rounds to zero and
+       frames * SLEW steps always clear frames * interval ticks. */
+    const uint64_t chunk =
+        (interval + RECOMP_NETPLAY_SLEW_FRAMES - 1u) / RECOMP_NETPLAY_SLEW_FRAMES;
+    *slew += (uint64_t)wait * interval;
+    const uint64_t step = *slew < chunk ? *slew : chunk;
+    *slew -= step;
+    return step;
+}
+
+uint64_t recomp_netplay_sync_slew(RecompNetplay *net, int32_t advantage, uint64_t interval)
+{
+    enum { N = RECOMP_NETPLAY_SYNC_FRAMES, M = RECOMP_NETPLAY_MICRO_SYNC_FRAMES };
+    net->local_samples[net->local_count++ % N] = advantage;
+    if (net->cooldown != 0u) {
+        --net->cooldown;
+        return 0u;
+    }
+    if (interval == 0u || net->local_count < M || net->peer_count < M) return 0u;
+    int64_t difference = 0;
+    for (uint32_t k = 0u; k < M; ++k) {
+        const uint32_t li = (net->local_count - 1u - k) % N;
+        const uint32_t pi = (net->peer_count - 1u - k) % N;
+        difference += (int64_t)net->local_samples[li] - (int64_t)net->peer_samples[pi];
+    }
+    if (difference <= 0) return 0u;
+    /* Cap before multiplying by interval so extreme advantages cannot overflow uint64_t. */
+    const int64_t max_diff = (int64_t)(2u * M * RECOMP_ROLLBACK_WINDOW);
+    if (difference > max_diff) difference = max_diff;
+    /* difference * interval / (2 * M), saturating on overflow for any uint64_t interval. */
+    const uint64_t divisor = 2u * M;
+    const uint64_t whole = (uint64_t)difference / divisor;
+    const uint64_t remainder = (uint64_t)difference % divisor;
+    const uint64_t tail = remainder * (interval / divisor) + (remainder * (interval % divisor)) / divisor;
+    const uint64_t base = whole != 0u && interval > UINT64_MAX / whole ? UINT64_MAX : whole * interval;
+    const uint64_t lead = base == UINT64_MAX || tail > UINT64_MAX - base ? UINT64_MAX : base + tail;
+    /* Ignore sub-quarter-frame jitter so quiet links never oscillate. */
+    if (lead < interval / 4u) return 0u;
+    const uint64_t chunk = interval / RECOMP_NETPLAY_MICRO_SLEW_DIV +
+        (interval % RECOMP_NETPLAY_MICRO_SLEW_DIV != 0u);
+    const uint32_t drain = (uint32_t)(lead / chunk + (lead % chunk != 0u));
+    net->cooldown = M + drain;
+    return lead;
+}
+
+uint64_t recomp_netplay_micro_slew_step(uint64_t *slew, uint64_t add_ticks, uint64_t interval)
+{
+    if (interval == 0u) return 0u;
+    const uint64_t chunk = interval / RECOMP_NETPLAY_MICRO_SLEW_DIV +
+        (interval % RECOMP_NETPLAY_MICRO_SLEW_DIV != 0u);
+    *slew = add_ticks > UINT64_MAX - *slew ? UINT64_MAX : *slew + add_ticks;
+    const uint64_t step = *slew < chunk ? *slew : chunk;
+    *slew -= step;
+    return step;
+}
+
+uint32_t recomp_netplay_input_delay_for(uint32_t rtt_ms, uint32_t jitter_ms, uint32_t hidden_frames)
+{
+    /* The other side should predict at most hidden_frames: half the effective
+       round trip in frames, rounded up, plus the frame a pad waits to be sent.
+       Jitter counts twice so the delay covers a slow pad, not only the average. */
+    enum { MOST = 4u };
+    if (rtt_ms >= 1000u || jitter_ms >= 500u) return MOST;
+    const uint32_t effective = rtt_ms + 2u * jitter_ms;
+    if (effective >= 1000u) return MOST;
+    const uint32_t predicted = (effective * 60u + 1999u) / 2000u + 1u;
+    if (predicted <= hidden_frames) return 0u;
+    return predicted - hidden_frames > MOST ? MOST : predicted - hidden_frames;
+}
+
+uint32_t recomp_netplay_input_delay(uint32_t rtt_ms)
+{
+    /* Keeps the default 2-frame hidden budget with zero jitter. At input delay 2
+       on a 100 ms round trip both sides kept 60 Hz, and at 0 they fell behind
+       (docs/rollback-netcode.md).
+       shortcut: the default budget is the development machine's; derive it from
+       measured rerun cost if slower PCs still drop below 60 Hz. */
+    return recomp_netplay_input_delay_for(rtt_ms, 0u, 2u);
+}
+
+uint32_t recomp_netplay_lockstep_delay(uint32_t rtt_ms)
+{
+    /* Lockstep runs no frame before the other side's pad for it arrives, so
+       each pad is sent this far ahead: half the round trip in frames, rounded
+       up, plus the frame a pad waits to be sent. */
+    if (rtt_ms >= 1000u) return RECOMP_ROLLBACK_WINDOW;
+    const uint32_t frames = (rtt_ms * 60u + 1999u) / 2000u + 1u;
+    return frames > RECOMP_ROLLBACK_WINDOW ? RECOMP_ROLLBACK_WINDOW : frames;
+}
+
+bool recomp_netplay_parse_delay(const char *text, uint32_t *delay)
+{
+    /* strtoul alone reads "abc" as 0 and "-1" as a wrapped, huge value, so
+       only a plain decimal number counts. The caller keeps the adaptive delay
+       for anything else. */
+    if (text == NULL || text[0] < '0' || text[0] > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    const unsigned long value = strtoul(text, &end, 10);
+    if (errno != 0 || end == NULL || *end != '\0') return false;
+    *delay = value > RECOMP_ROLLBACK_WINDOW ? RECOMP_ROLLBACK_WINDOW : (uint32_t)value;
+    return true;
 }
 
 void recomp_netplay_add_check(RecompNetplay *net, uint32_t frame, uint64_t hash)
@@ -849,4 +500,3 @@ bool recomp_netplay_own_check(const RecompNetplay *net, uint64_t *mine)
     }
     return false;
 }
-

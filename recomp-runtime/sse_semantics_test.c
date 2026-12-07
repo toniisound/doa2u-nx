@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "recomp_types.h"
 
@@ -32,6 +33,21 @@ static int expect_u32(const char *check, uint32_t actual, uint32_t expected)
         (unsigned long)actual,
         (unsigned long)expected);
     return 0;
+}
+
+/* Bit views of a float; recomp_types.h redirects memcpy to guest memory. */
+static uint32_t float_bits(float value)
+{
+    RecompXmm lanes;
+    lanes.f[0] = value;
+    return lanes.u[0];
+}
+
+static float bits_float(uint32_t bits)
+{
+    RecompXmm lanes;
+    lanes.u[0] = bits;
+    return lanes.f[0];
 }
 
 static RecompXmm row(float a, float b, float c, float d)
@@ -98,7 +114,9 @@ static int mmx_native_lanes(void)
         for (unsigned i = 0; i < 8; ++i)
             expected[4].ub[i] = (uint8_t)(((unsigned)a.ub[i] + b.ub[i] + 1) / 2);
         for (unsigned i = 0; i < 2; ++i) {
-            expected[7].d[i] = a.d[i] >> (count >= 32 ? 31 : count);
+            /* Floor division by 2^count: arithmetic shift without signed >>. */
+            const int64_t unit = (int64_t)1 << (count >= 32 ? 31 : count);
+            expected[7].d[i] = (int32_t)((a.d[i] - (a.d[i] < 0 ? unit - 1 : 0)) / unit);
             expected[8].uw[2*i] = a.uw[i];
             expected[8].uw[2*i+1] = b.uw[i];
             expected[9].uw[2*i] = a.uw[i+2];
@@ -303,9 +321,12 @@ int recomp_sse_semantics_test(void)
             UINT64_C(0x8000000080000000), 1u);
 #if RECOMP_HOST_X86
         /* Portable hosts round to nearest; only x86 follows a changed MXCSR. */
+        /* volatile: an optimiser may fold a constant conversion at build time,
+           under the default rounding, before the mode below is set. */
+        volatile float low = -1.2f, high = 2.9f;
         unsigned control = _mm_getcsr();
         _MM_SET_ROUNDING_MODE(_MM_ROUND_DOWN);
-        value = MMX_FROM_PS(-1.2f, 2.9f, 0);
+        value = MMX_FROM_PS(low, high, 0);
         _mm_setcsr(control);
         passed &= expect_u32("cvtps2pi MXCSR rounding", value.ud[0], 0xfffffffeu);
         passed &= expect_u32("cvtps2pi MXCSR second lane", value.ud[1], 2u);
@@ -331,9 +352,28 @@ int recomp_sse_semantics_test(void)
         passed &= expect_u32("cvtss2si ties to even", (uint32_t)MMX_CVT_F2I(2.5f, 0), 2u);
         passed &= expect_u32("cvttss2si chops", (uint32_t)MMX_CVT_F2I(-2.7f, 1), 0xfffffffeu);
         passed &= expect_u32("cvtss2si NaN", (uint32_t)MMX_CVT_F2I(NAN, 0), 0x80000000u);
-        /* An estimate, not 1/x: Intel documents 1.5 * 2^-12 relative error. */
-        passed &= expect_u32("rcpss estimate",
-            fabsf(recomp_rcpss(3.0f) * 3.0f - 1.0f) <= 0.000367f, 1u);
+        /* Estimates with Intel's bits, not 1/x (see recomp_rcpss). */
+        passed &= expect_u32("rcpss 3", float_bits(recomp_rcpss(3.0f)), 0x3eaaa000u);
+        passed &= expect_u32("rcpss -0", float_bits(recomp_rcpss(-0.0f)), 0xff800000u);
+        passed &= expect_u32("rcpss denormal", float_bits(recomp_rcpss(bits_float(0x007fffffu))), 0x7f800000u);
+        passed &= expect_u32("rcpss tiny result", float_bits(recomp_rcpss(bits_float(0xfe800000u))), 0x80000000u);
+        passed &= expect_u32("rcpss infinity", float_bits(recomp_rcpss(INFINITY)), 0u);
+        passed &= expect_u32("rsqrtss 1", float_bits(recomp_rsqrtss(1.0f)), 0x3f7ff000u);
+        passed &= expect_u32("rsqrtss 2", float_bits(recomp_rsqrtss(2.0f)), 0x3f34f800u);
+        passed &= expect_u32("rsqrtss 0", float_bits(recomp_rsqrtss(0.0f)), 0x7f800000u);
+        passed &= expect_u32("rsqrtss negative", float_bits(recomp_rsqrtss(-1.0f)), 0xffc00000u);
+        passed &= expect_u32("rsqrtss infinity", float_bits(recomp_rsqrtss(INFINITY)), 0u);
+        /* Every table interval: RCPSS over [1, 2), RSQRTSS over [1, 4) for
+           both exponent parities, hashed from the 12-bit results. */
+        {
+            uint32_t rcp = 0u, rsqrt = 0u;
+            for (uint32_t i = 0u; i < 2048u; ++i) {
+                rcp = rcp * 31u + (float_bits(recomp_rcpss(bits_float(0x3f800000u + (i << 12)))) >> 11);
+                rsqrt = rsqrt * 31u + (float_bits(recomp_rsqrtss(bits_float(0x3f800000u + (i << 13)))) >> 11);
+            }
+            passed &= expect_u32("rcpss table", rcp, 0x935c1ceau);
+            passed &= expect_u32("rsqrtss table", rsqrt, 0x11e62ffbu);
+        }
     }
 
     {
@@ -401,6 +441,33 @@ int recomp_sse_semantics_test(void)
         passed &= expect_u32("cached page zero preserves thread", MEM32(XBOX_FS_BASE + 0x28u), XBOX_STARTUP_THREAD_OBJECT);
         passed &= expect_u32("cached page zero preserves PRCB callback", MEM32(MEM32(XBOX_FS_BASE + 0x20u) + 0x250u), 0u);
         recomp_runtime_init(NULL, 0u, NULL, 0u, NULL, 0u);
+    }
+
+    /* Packed transfers: whole guest RAM takes the inline path, a small region the translated one. */
+    for (int whole_ram = 0; whole_ram < 2; ++whole_ram) {
+        const size_t size = whole_ram ? RECOMP_XBOX_RAM_SIZE : 0x40u;
+        uint8_t *image = calloc(1u, size);
+        RecompMemoryRegion region = {0u, (uint32_t)size, image};
+        RecompXmm value = row(1.0f, 2.0f, 3.0f, 4.0f), low = row(0.0f, 0.0f, 0.0f, 0.0f);
+        const float written[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        recomp_runtime_init(&region, 1u, NULL, 0u, NULL, 0u);
+        passed &= expect_u32("packed path", recomp_fast_ram != NULL, (uint32_t)whole_ram);
+        XMM_STORE(0x10u, value);
+        passed &= expect_u32("movaps store", (memcmp)(image + 0x10, written, 16u) == 0, 1u);
+        passed &= expect_float("movaps load", XMM_MEM(0x10u).f[3], 4.0f);
+        if (whole_ram)
+            passed &= expect_float("movaps load through the cached alias",
+                XMM_MEM(RECOMP_XBOX_CACHED_ALIAS + 0x10u).f[2], 3.0f);
+        XMM_LOAD_LOW(low, 0x18u);
+        XMM_LOAD_HIGH(low, 0x10u);
+        passed &= expect_float("movlps load", low.f[1], 4.0f);
+        passed &= expect_float("movhps load", low.f[2], 1.0f);
+        XMM_STORE_HIGH(0x20u, value);
+        XMM_STORE_LOW(0x28u, value);
+        passed &= expect_float("movhps store", MEMF(0x24u), 4.0f);
+        passed &= expect_float("movlps store", MEMF(0x28u), 1.0f);
+        recomp_runtime_init(NULL, 0u, NULL, 0u, NULL, 0u);
+        free(image);
     }
 
     return passed;

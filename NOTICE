@@ -17,6 +17,11 @@ The Windows presenter builds SMAA by Jorge Jimenez and coauthors from
 iryoku/smaa, revision 71c806a838bdd7d517df19192a20f0c61b3ca29d, under its MIT
 license. Its original notices and LICENSE.txt remain in the fetched source.
 
+Both presenters sharpen with a port of the CasFilter of AMD FidelityFX CAS
+(GPUOpen-Effects/FidelityFX-CAS, revision
+9fabcc9a2c45f958aff55ddfda337e74ef894b7f) in recomp-runtime/d3d_cas.h, under
+its MIT license, whose text is in recomp-runtime/licenses/FidelityFX-CAS.txt.
+
 The Windows Vulkan renderer loads shaderc.dll from LWJGL 3.4.3
 (org.lwjgl:lwjgl-shaderc, natives-windows), which records source revision
 2c8cae7. The build fetches it. shaderc and the SPIRV-Tools code it contains
@@ -24,9 +29,25 @@ are under the Apache License 2.0; its glslang code is under glslang's BSD,
 MIT and Apache 2.0 licenses. Each keeps its own notices. LWJGL's build is
 under the BSD 3-Clause license.
 
-The runner links miniupnpc 2.3.3 (miniupnp/miniupnp, tag miniupnpc_2_3_3),
-Copyright (c) 2005-2025 Thomas Bernard, under the BSD 3-Clause license. The
-build fetches it; its LICENSE remains in the fetched source.
+SDL3 (libsdl-org/SDL) drives input, audio and video. The Windows ZIP carries
+the official VC build of release 3.4.16, its x64 SDL3.dll, beside Launcher.exe
+so the launcher can name a PlayStation pad's buttons. SDL3 is Copyright (C)
+1997-2026 Sam Lantinga and contributors, under the zlib license, whose text is
+in recomp-runtime/licenses/SDL3.txt.
+
+The same renderer turns SPIR-V into DXIL for SDL_GPU's Direct3D 12 backend
+with SDL_shadercross (libsdl-org/SDL_shadercross, revision
+1ff05bec573988a98ef9e0260b4da44f512b8367), under the zlib license, whose text
+is in recomp-runtime/licenses/SDL_shadercross.txt. It needs SPIRV-Cross
+(KhronosGroup/SPIRV-Cross, revision
+1a6169566c73d3da552748fc372fe2bbb856e46e) under the Apache License 2.0, whose
+text is in recomp-runtime/licenses/SPIRV-Cross.txt, and Microsoft's
+DirectXShaderCompiler release v1.9.2602 (dxc_2026_02_20.zip): the build
+fetches it, checks its SHA-256 and copies dxcompiler.dll and dxil.dll beside
+the runner. DXC is under the University of Illinois/NCSA Open Source License
+and the MIT and Microsoft licenses whose texts are in
+recomp-runtime/licenses/DirectXShaderCompiler-*.txt. All three are fetched at
+build time and not redistributed by this repository.
 
 The runner decodes movie video with pl_mpeg by Dominic Szablewski
 (phoboslab/pl_mpeg, revision c871f2be022ece7ef4f64230b4fb8e1fb9eb6023), under
@@ -51,6 +72,40 @@ author's MAME linking exception. The build fetches PPSSPP's copy
 whose files carry their notices, and patches out PPSSPP's own configuration
 header with recomp-runtime/xbrz_patch.cmake.
 
+The PlayStation button glyphs in assets/glyphs/playstation are from Kenney's
+Input Prompts pack, version 1.5A (kenney.nl/assets/input-prompts), by Kenney
+(www.kenney.nl), under Creative Commons Zero (CC0). Only the glyphs the
+runtime and the launchers draw are included, and their license text is in
+assets/glyphs/playstation/LICENSE.txt.
+
+The texture pack's key, file naming and DDS header in
+recomp-runtime/texture_pack.cpp are copied from XboxXBE-Recomp's texture
+dumper (gpu::texturedumper in sdk/runtime/gpu/texturedumper.cpp and gpu::Hash
+in sdk/runtime/gpu/shaders.cpp), Copyright (c) 2026 TGP482, under the MIT
+license:
+
+MIT License
+
+Copyright (c) 2026 TGP482
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 The free camera's overlay draws with Dear ImGui by Omar Cornut, release
 1.91.9 (ocornut/imgui), fetched at configuration under its MIT license, whose
 notices remain in the fetched source.
@@ -61,8 +116,14 @@ Lee, Luigi Auriemma, and the MonoGame Team, under the zlib license, whose
 full text the file keeps.
 
 tools/build_prerequisites.py and its test are adapted from NoRain211/doaxbv-re
-at commit 5761e89, under GPL-3.0-or-later. The build downloads, but does not
-redistribute, the llvm-mingw compiler by Martin Storsjö and contributors.
+at commit 5761e89, under GPL-3.0-or-later. On Windows, source checkouts download
+the llvm-mingw compiler by Martin Storsjö and contributors and Ninja v1.13.2
+(ninja-build/ninja, Apache License 2.0); the Windows release ZIP redistributes
+both under tools/llvm-mingw and tools/ninja (with the Apache License 2.0 text in
+tools/ninja/COPYING and recomp-runtime/licenses/SPIRV-Cross.txt).
+The soundtrack and voice importers likewise download, but do not
+redistribute, Gyan Doshi's ffmpeg essentials build (FFmpeg, GPL), whose
+license remains in tools/ffmpeg.
 
 The XAudio 2.9 I3DL2 reverb conversion in recomp-runtime/xaudio2_reverb.h is
 altered from FAudio (FNA-XNA/FAudio, ReverbConvertI3DL2ToNative9 in

@@ -2,6 +2,7 @@
 #define DOAXBV_RECOMP_D3D_TEXTURE_MODEL_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -74,6 +75,36 @@ bool recomp_d3d_texture_resolve_cpu_address(
     uint32_t locked_address,
     uint32_t *cpu_address);
 
+/* Decodes a 5849 linear surface Size dword into width, height, and byte pitch.
+   Any output pointer may be NULL. */
+static inline void recomp_d3d_surface_decode_size(
+    uint32_t size_dword,
+    uint32_t *width,
+    uint32_t *height,
+    uint32_t *pitch)
+{
+    if (width != NULL) {
+        *width = (size_dword & 0xfffu) + 1u;
+    }
+    if (height != NULL) {
+        *height = ((size_dword >> 12u) & 0xfffu) + 1u;
+    }
+    if (pitch != NULL) {
+        *pitch = ((size_dword >> 24u) + 1u) * 64u;
+    }
+}
+
+/* Encodes linear surface dimensions and 64-byte-aligned pitch into a 5849 Size dword. */
+static inline uint32_t recomp_d3d_surface_encode_size(
+    uint32_t width,
+    uint32_t height,
+    uint32_t pitch)
+{
+    return (((pitch / 64u) - 1u) << 24u) |
+        (((height - 1u) & 0xfffu) << 12u) |
+        ((width - 1u) & 0xfffu);
+}
+
 /* `descriptor_byte` is the guest's own per-format descriptor, read from the
    table the D3D8 code indexes by format byte. Passing it in keeps this
    decode free of guest memory access. */
@@ -85,6 +116,28 @@ bool recomp_d3d_texture_describe(
     RecompD3dTextureDesc *out);
 uint32_t recomp_d3d_texture_compressed_mip_span(
     const RecompD3dTextureDesc *desc);
+
+/* One level of an uncompressed swizzled guest texture: where the guest stores
+   it and how many bytes it holds. Level 0 starts at desc->data and each next
+   level follows the previous one, the way the guest lays out its mip chain. */
+typedef struct RecompD3dTextureLevel {
+    uint32_t offset;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bytes;
+} RecompD3dTextureLevel;
+
+/* Fills `out` for `level` of a non-linear 2D texture. Returns false unless the
+   descriptor is one of those, both dimensions are powers of two, the sizes are
+   sane and the level is inside the chain. */
+bool recomp_d3d_texture_uncompressed_level(
+    const RecompD3dTextureDesc *desc,
+    uint32_t level,
+    RecompD3dTextureLevel *out);
+/* The whole guest span of that chain, or 0 when it cannot be described. */
+uint32_t recomp_d3d_texture_uncompressed_mip_span(
+    const RecompD3dTextureDesc *desc);
+
 void recomp_d3d_texture_census_record(
     RecompD3dTextureCensus *census,
     const RecompD3dTextureDesc *desc,

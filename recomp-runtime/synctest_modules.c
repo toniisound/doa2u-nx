@@ -1,13 +1,17 @@
 #include "synctest.h"
 
+#include "combo_hud.h"
 #include "d3d8_adapter.h"
+#include "d3d8_resource_adapter.h"
 #include "d3d_vblank.h"
 #include "dsound_api_adapter.h"
 #include "dsound_buffer_adapter.h"
 #include "dsound_effects_adapter.h"
 #include "fiber_adapter.h"
+#include "hold_feedback.h"
 #include "input_adapter.h"
 #include "kernel_abi.h"
+#include "live_xapi.h"
 #include "mwply_adapter.h"
 #include "program_manual.h"
 #include "runtime.h"
@@ -119,16 +123,11 @@ void recomp_synctest_mask_ignored(uint8_t *ram, size_t size)
     }
 }
 
-size_t recomp_synctest_ignored_ranges(RecompRamRange *ranges, size_t capacity)
-{
-    return build_ignore_ranges(ranges, capacity);
-}
-
 /* Guest time plus the presenter marks derived from it; both rewind together
    or a replayed frame waits on a vblank from the abandoned timeline. */
 typedef struct ClockState {
     RecompFrameClockState clock;
-    uint64_t vblank[2];
+    uint64_t vblank[RECOMP_D3D_VBLANK_STATE_WORDS];
 } ClockState;
 static size_t clock_size(void) { return sizeof(ClockState); }
 static void clock_save(void *state)
@@ -205,7 +204,7 @@ static bool host_reads_restorable(const void *state, size_t size)
 
 void recomp_synctest_install_default_modules(void)
 {
-    RecompSyncTestModule table[15];
+    RecompSyncTestModule table[18];
     size_t count = 0u;
     recomp_synctest_set_ram_equal(ram_equal);
     table[count++] = (RecompSyncTestModule){"cpu", recomp_runtime_state_size(),
@@ -218,8 +217,8 @@ void recomp_synctest_install_default_modules(void)
         recomp_fiber_adapter_state_equal,
         fibers_restorable, false};
     table[count++] = (RecompSyncTestModule){"threads", recomp_kernel_thread_state_size(),
-        recomp_kernel_thread_state_save, recomp_kernel_thread_state_restore, NULL,
-        threads_restorable, true};
+        recomp_kernel_thread_state_save, recomp_kernel_thread_state_restore,
+        recomp_kernel_thread_state_equal, threads_restorable, true};
     table[count++] = (RecompSyncTestModule){"thread_fibers",
         recomp_kernel_thread_fiber_state_size(),
         recomp_kernel_thread_fiber_state_save, recomp_kernel_thread_fiber_state_restore,
@@ -227,18 +226,23 @@ void recomp_synctest_install_default_modules(void)
     table[count++] = (RecompSyncTestModule){"file_positions",
         recomp_kernel_file_state_size(),
         recomp_kernel_file_state_save, recomp_kernel_file_state_restore,
-        NULL, file_positions_restorable, false};
+        recomp_kernel_file_state_equal, file_positions_restorable, false};
     table[count++] = (RecompSyncTestModule){"allocations", recomp_kernel_memory_state_size(),
-        recomp_kernel_memory_state_save, recomp_kernel_memory_state_restore};
+        recomp_kernel_memory_state_save, recomp_kernel_memory_state_restore,
+        recomp_kernel_memory_state_equal};
     table[count++] = (RecompSyncTestModule){"heap", heap_size(), heap_save, heap_restore};
     table[count++] = (RecompSyncTestModule){"input", recomp_input_adapter_state_size(),
         recomp_input_adapter_state_save, recomp_input_adapter_state_restore};
     table[count++] = (RecompSyncTestModule){"d3d8", recomp_d3d8_state_size(),
-        recomp_d3d8_state_save, recomp_d3d8_state_restore};
+        recomp_d3d8_state_save, recomp_d3d8_state_restore, recomp_d3d8_state_equal};
+    table[count++] = (RecompSyncTestModule){"d3d8_resources", recomp_d3d8_resource_state_size(),
+        recomp_d3d8_resource_state_save, recomp_d3d8_resource_state_restore,
+        recomp_d3d8_resource_state_equal};
     table[count++] = (RecompSyncTestModule){"dsound_api", recomp_dsound_api_state_size(),
         recomp_dsound_api_state_save, recomp_dsound_api_state_restore};
     table[count++] = (RecompSyncTestModule){"dsound_buffers", recomp_dsound_buffer_state_size(),
-        recomp_dsound_buffer_state_save, recomp_dsound_buffer_state_restore};
+        recomp_dsound_buffer_state_save, recomp_dsound_buffer_state_restore,
+        recomp_dsound_buffer_state_equal};
     table[count++] = (RecompSyncTestModule){"dsound_effects", recomp_dsound_effects_state_size(),
         recomp_dsound_effects_state_save, recomp_dsound_effects_state_restore, NULL,
         effects_restorable};
@@ -246,6 +250,12 @@ void recomp_synctest_install_default_modules(void)
         save_storage_save, save_storage_restore, NULL, save_storage_restorable, true};
     table[count++] = (RecompSyncTestModule){"host_reads", sizeof(unsigned),
         host_reads_save, host_reads_restore, NULL, host_reads_restorable, true};
+    /* The overlays' trackers: host state that follows the fight, rewound with it
+       so a rollback's frames run again count once. Each player's own choice. */
+    table[count++] = (RecompSyncTestModule){"frame_data", recomp_combo_hud_frame_state_size(),
+        recomp_combo_hud_frame_state_save, recomp_combo_hud_frame_state_restore, NULL, NULL, true};
+    table[count++] = (RecompSyncTestModule){"hold_feedback", recomp_hold_feedback_state_size(),
+        recomp_hold_feedback_state_save, recomp_hold_feedback_state_restore, NULL, NULL, true};
     recomp_synctest_set_modules(table, count);
 }
 
@@ -266,4 +276,5 @@ void recomp_reset_runtime_modules(void)
     recomp_program_lookup_reset();
     recomp_input_adapter_reset();
     recomp_xapi_frame_clock_reset();
+    recomp_live_xapi_reset();
 }

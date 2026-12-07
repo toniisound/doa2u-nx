@@ -78,10 +78,23 @@ void recomp_debug_service(uint32_t service, uint32_t arg_va);
 /* FS state stays outside guest physical allocations, including page zero. */
 #define XBOX_FS_BASE XBOX_PCR_BASE
 
+/* A direct call takes a manual hook over the generated body. Hooks change only
+   with boot settings, so each call site keeps its target until a reboot moves
+   recomp_program_lookup_generation; asking the hook chain on every call cost
+   about 9% of the game thread on busy stages. The lifter emits literal va and
+   fn for each expansion, so a site's cached target stays valid. Guest code runs
+   one thread at a time, so the site's two statics need no lock. */
+extern uint32_t recomp_program_lookup_generation;
 #define RECOMP_ABI_CALL(va, fn) do { \
-    RecompFunction manual = recomp_lookup_manual((uint32_t)(va)); \
-    if (manual != NULL) manual(); \
-    else (fn)(); \
+    static RecompFunction recomp_site_target; \
+    static uint32_t recomp_site_generation; \
+    uint32_t recomp_site_boot = recomp_program_lookup_generation; \
+    if (recomp_site_generation != recomp_site_boot) { \
+        RecompFunction manual = recomp_lookup_manual((uint32_t)(va)); \
+        recomp_site_target = manual != NULL ? manual : (fn); \
+        recomp_site_generation = recomp_site_boot; \
+    } \
+    recomp_site_target(); \
 } while (0)
 #define RECOMP_ICALL_SAFE_AT(address, saved_esp, site) \
     RECOMP_ICALL_SAFE(address, saved_esp)
@@ -124,21 +137,7 @@ void recomp_unimpl(const char *text, uint32_t va);
 /* rdtsc at the Xbox CPU clock, 733.33 MHz. */
 uint64_t xbox_ReadTimeStampCounter(void);
 
-/* x87 precision control (control word bits 8-9). PC=24 rounds every
-   arithmetic result to float precision while keeping the register's
-   exponent range. Ported from the lifter's runtime template. */
-static inline double recomp_fp_round24(double x)
-{
-    double ax = fabs(x);
-    int e;
-
-    if ((ax <= 3.4028234663852886e38 && ax >= 1.1754943508222875e-38) ||
-        ax == 0.0 || x != x || ax == INFINITY) {
-        return (double)(float)x;
-    }
-    x = frexp(x, &e);
-    return ldexp((double)(float)x, e);
-}
+/* x87 precision control (control word bits 8-9), using recomp_fp_round24 from runtime.h. */
 #define RECOMP_FP_PC(x) \
     ((g_fp_control_word & 0x300u) ? (double)(x) : recomp_fp_round24(x))
 /* RECOMP_FCMP result as status-word C3/C2/C0. */
@@ -515,21 +514,38 @@ static inline uint32_t RC_ROT(uint32_t value, unsigned count, int *cf,
    register itself is a host local and is addressed as a host pointer. */
 #define XMM_MEM(address) recomp_xmm_mem((uint32_t)(address))
 #define XMM_STORE(address, reg) \
-    recomp_guest_store((uint32_t)(address), &(reg), 16u)
+    recomp_packed_store((uint32_t)(address), &(reg), 16u)
 #define XMM_LOAD_LOW(reg, address) \
-    recomp_guest_load(&(reg).f[0], (uint32_t)(address), 8u)
+    recomp_packed_load(&(reg).f[0], (uint32_t)(address), 8u)
 #define XMM_STORE_LOW(address, reg) \
-    recomp_guest_store((uint32_t)(address), &(reg).f[0], 8u)
+    recomp_packed_store((uint32_t)(address), &(reg).f[0], 8u)
 #define XMM_LOAD_HIGH(reg, address) \
-    recomp_guest_load(&(reg).f[2], (uint32_t)(address), 8u)
+    recomp_packed_load(&(reg).f[2], (uint32_t)(address), 8u)
 #define XMM_STORE_HIGH(address, reg) \
-    recomp_guest_store((uint32_t)(address), &(reg).f[2], 8u)
+    recomp_packed_store((uint32_t)(address), &(reg).f[2], 8u)
+
+/* Guest RAM inline, as the scalar accessors do; everything else translated. */
+static inline void recomp_packed_load(void *destination, uint32_t source, size_t size)
+{
+    const uint8_t *memory = recomp_memory_ram(source, size);
+
+    if (memory != NULL) (memcpy)(destination, memory, size);
+    else recomp_guest_load(destination, source, size);
+}
+
+static inline void recomp_packed_store(uint32_t destination, const void *source, size_t size)
+{
+    uint8_t *memory = recomp_memory_ram(destination, size);
+
+    if (memory != NULL) (memcpy)(memory, source, size);
+    else recomp_guest_store(destination, source, size);
+}
 
 static inline RecompXmm recomp_xmm_mem(uint32_t address)
 {
     RecompXmm value;
 
-    recomp_guest_load(&value, address, 16u);
+    recomp_packed_load(&value, address, 16u);
     return value;
 }
 
@@ -701,20 +717,6 @@ static inline uint32_t XMM_MOVEMASK(RecompXmm a)
 }
 
 #if RECOMP_HOST_X86
-#ifndef RECOMP_PORTABLE_MATH
-/* RCPSS/RSQRTSS are table approximations; the host instruction gives the
-   guest's bits on Intel, where exact division would not. AMD's table differs. */
-static inline float recomp_rcpss(float x)
-{
-    return _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(x)));
-}
-
-static inline float recomp_rsqrtss(float x)
-{
-    return _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x)));
-}
-#endif
-
 /* CVTSS2SI rounds under MXCSR (host default: nearest); CVTTSS2SI chops.
    Out of range and NaN give the integer indefinite 0x80000000. */
 static inline int32_t MMX_CVT_F2I(float v, int truncate)
@@ -732,20 +734,53 @@ static inline int32_t MMX_CVT_F2I(float v, int truncate)
 }
 #endif
 
-#if !RECOMP_HOST_X86 || defined(RECOMP_PORTABLE_MATH)
-/* Only Intel's table gives the guest's bits; AMD's differs and other hosts
-   have none. Non-x86 hosts and netplay builds, which must match on every
-   host, use the exact quotient, within Intel's documented 1.5 * 2^-12 error. */
+/* RCPSS and RSQRTSS are estimates, and the game's own square root (0x282ef0)
+   refines one with a single Newton step, so the estimate's low bits reach
+   fight logic (issue #199). Intel's result is 1/x or 1/sqrt(x) at the middle
+   of the interval that the top 11 bits select (RCPSS: mantissa; RSQRTSS:
+   exponent parity and mantissa), rounded to 12 fraction bits. Computing it
+   gives every host the same bits; AMD's instruction and the exact quotient
+   differ. They are taken to be the Xbox CPU's, unmeasured on a console.
+   Zeros and denormals give infinity; tiny results flush to zero. */
 static inline float recomp_rcpss(float x)
 {
-    return 1.0f / x;
+    union { float f; uint32_t u; } value = { x };
+    const uint32_t sign = value.u & 0x80000000u;
+    const uint32_t exponent = (value.u >> 23) & 0xffu;
+    const uint32_t divisor = 4097u + 2u * ((value.u >> 12) & 0x7ffu);
+
+    if (exponent == 0xffu && (value.u & 0x7fffffu) != 0u) return x + x;
+    if (exponent == 0u) {
+        value.u = sign | 0x7f800000u;
+    } else if (exponent >= 253u) {
+        value.u = sign;
+    } else {
+        value.u = sign | ((253u - exponent) << 23) |
+            (((0x4000000u + divisor) / (2u * divisor) - 4096u) << 11);
+    }
+    return value.f;
 }
 
 static inline float recomp_rsqrtss(float x)
 {
-    return 1.0f / sqrtf(x);
+    union { float f; uint32_t u; } value = { x };
+    const uint32_t exponent = (value.u >> 23) & 0xffu;
+    double midpoint = (2049u + 2u * ((value.u >> 13) & 0x3ffu)) / 2048.0;
+
+    if (exponent == 0xffu && (value.u & 0x7fffffu) != 0u) return x + x;
+    if (exponent == 0u) {
+        value.u = (value.u & 0x80000000u) | 0x7f800000u;
+    } else if ((value.u & 0x80000000u) != 0u) {
+        value.u = 0xffc00000u;
+    } else if (exponent == 0xffu) {
+        value.u = 0u;
+    } else {
+        if ((exponent & 1u) == 0u) midpoint *= 2.0;
+        value.u = ((190u - ((exponent + 1u) >> 1)) << 23) |
+            ((uint32_t)(4096.0 * (2.0 / sqrt(midpoint) - 1.0) + 0.5) << 11);
+    }
+    return value.f;
 }
-#endif
 
 /* ── MMX ────────────────────────────────────────────────────────────────
    The register file lives in runtime.h. Use SSE2's low 64 bits so packed
@@ -973,7 +1008,7 @@ static inline RecompMmx MMX_PSRAW(RecompMmx a, uint64_t count)
     RecompMmx r;
     unsigned shift = count > 15u ? 15u : (unsigned)count;
 
-    for (int i = 0; i < 4; ++i) r.w[i] = (int16_t)(a.w[i] >> shift);
+    for (int i = 0; i < 4; ++i) r.w[i] = (int16_t)(a.w[i] < 0 ? ~(~a.w[i] >> shift) : a.w[i] >> shift);
     return r;
 }
 
@@ -982,7 +1017,7 @@ static inline RecompMmx MMX_PSRAD(RecompMmx a, uint64_t count)
     RecompMmx r;
     unsigned shift = count > 31u ? 31u : (unsigned)count;
 
-    for (int i = 0; i < 2; ++i) r.d[i] = a.d[i] >> shift;
+    for (int i = 0; i < 2; ++i) r.d[i] = a.d[i] < 0 ? ~(~a.d[i] >> shift) : a.d[i] >> shift;
     return r;
 }
 

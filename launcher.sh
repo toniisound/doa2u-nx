@@ -1,13 +1,22 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # macOS and Linux counterpart of Launcher.exe: pick resolution,
-# anti-aliasing, widescreen, the intro skip and 5.1 surround (saved to
-# private/launcher.json), then play with those choices.
+# anti-aliasing, widescreen, the intro skip, 5.1 surround and the staff-roll
+# dedication card (saved to private/launcher.json), then play with those choices.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Linux builds its launcher beside the runner (tools/launcher_sdl.cpp).
+# The Linux package ships a prebuilt launcher (tools/build_linux_launcher.sh), so its GAME page
+# works before any build. A checkout has none and uses the one the game build makes.
 if [[ "$(uname -s)" != "Darwin" ]]; then
+    PREBUILT="${ROOT}/tools/artifacts/launcher-linux-x86_64"
+    # It is x86_64 only; other machines (ARM Linux) use the launcher their game build makes.
+    if [[ -x "${PREBUILT}" && "$(uname -m)" == "x86_64" ]]; then
+        if "${PREBUILT}" "${ROOT}"; then
+            exec "${ROOT}/run_game.sh" --play --saved "$@"
+        fi
+        exit 1
+    fi
     exec "${ROOT}/run_game.sh" --play --launcher "$@"
 fi
 

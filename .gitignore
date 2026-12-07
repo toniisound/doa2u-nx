@@ -1,6 +1,10 @@
 # Private inputs and generated game output
 private/**
 !private/README.md
+# Players' mods (README: Mods) hold their own and the game's content.
+/mods/
+/jukebox/
+/textures/
 orig/
 dump/
 dumps/
@@ -15,6 +19,8 @@ recomp_dispatch.c
 recomp_funcs.h
 tools/artifacts/
 tools/llvm-mingw/
+tools/ffmpeg/
+tools/ninja/
 tools/disasm/output/
 
 # Game and console artifacts
@@ -45,6 +51,8 @@ UserMusic/
 ghidra_projects/
 *.gpr
 *.rep
+*.lock
+*.lock~
 *.gzf
 third_party/**
 !third_party/README.md
@@ -70,3 +78,5 @@ Thumbs.db
 # Windows launchers, built by tools/package_test.py --launchers .
 /Launcher.exe
 /DOA2U.exe
+/VoiceEditor.exe
+/JukeboxEditor.exe

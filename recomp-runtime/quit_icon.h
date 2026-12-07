@@ -15,6 +15,21 @@ enum { QUIT_ICON_SIZE = 128 };
    widescreen pictures, 1 for the others). */
 void recomp_quit_icon_draw(float squeeze, uint8_t grey[QUIT_ICON_SIZE * QUIT_ICON_SIZE],
     uint8_t alpha[QUIT_ICON_SIZE * QUIT_ICON_SIZE]);
+/* The same for the Jukebox's picture: a record and a quaver. */
+void recomp_jukebox_icon_draw(float squeeze, uint8_t grey[QUIT_ICON_SIZE * QUIT_ICON_SIZE],
+    uint8_t alpha[QUIT_ICON_SIZE * QUIT_ICON_SIZE]);
+/* The same for PC Settings' picture: a monitor and a gear. */
+void recomp_pc_icon_draw(float squeeze, uint8_t grey[QUIT_ICON_SIZE * QUIT_ICON_SIZE],
+    uint8_t alpha[QUIT_ICON_SIZE * QUIT_ICON_SIZE]);
+/* The same for the Battle category's picture: crossed blades over a crest. */
+void recomp_battle_icon_draw(float squeeze, uint8_t grey[QUIT_ICON_SIZE * QUIT_ICON_SIZE],
+    uint8_t alpha[QUIT_ICON_SIZE * QUIT_ICON_SIZE]);
+/* The same for the Extras/Bonus category's picture: film strip, gallery frame and music note. */
+void recomp_extras_icon_draw(float squeeze, uint8_t grey[QUIT_ICON_SIZE * QUIT_ICON_SIZE],
+    uint8_t alpha[QUIT_ICON_SIZE * QUIT_ICON_SIZE]);
+/* The same for the Settings category's picture: a three-slider control panel. */
+void recomp_settings_icon_draw(float squeeze, uint8_t grey[QUIT_ICON_SIZE * QUIT_ICON_SIZE],
+    uint8_t alpha[QUIT_ICON_SIZE * QUIT_ICON_SIZE]);
 
 #ifdef __cplusplus
 }

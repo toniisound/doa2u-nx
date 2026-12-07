@@ -1,4 +1,5 @@
 #include "audio_output.h"
+#include "audio_output_common.h"
 #include "audio_capture_xapo.h"
 #include "audio_xtalk_xapo.h"
 
@@ -18,8 +19,11 @@ namespace {
 
 constexpr uint32_t kVoiceCount = RECOMP_AUDIO_OUTPUT_SLOTS;
 /* The ring bounds memory; the time budget bounds latency, so voices that
-   submit millisecond pieces are not dropped after a few milliseconds. */
-constexpr uint32_t kQueueSize = 128;
+   submit millisecond pieces are not dropped after a few milliseconds. It
+   holds XAudio2's own limit (XAUDIO2_MAX_QUEUED_BUFFERS, 64) at most: a 65th
+   SubmitSourceBuffer fails with XAUDIO2_E_INVALID_CALL, which disables the
+   output, where a full ring only drops the piece. */
+constexpr uint32_t kQueueSize = 64;
 constexpr float kMaxQueueMs = 250.0f;
 constexpr uint32_t kMaxBufferBytes = 160000;
 /* Silence queued ahead of a new or starved voice, so producer jitter (15.6 ms
@@ -44,11 +48,22 @@ struct OutputVoice {
     uint32_t front, queued;
     uint64_t bytes_submitted;
     float level_ms;
+    int32_t last_volume_db;
+    float last_gain, last_ratio;
 };
 
 struct VoiceRouting {
     uint32_t channels;
     float dry[3 * 6], wet[3 * 2];
+};
+
+/* Serializes backend state across DirectSound, pump, movie, hit-voice, and
+   jukebox callers. Lock order is always dsound output_lock -> output_mutex. */
+SRWLOCK output_mutex = SRWLOCK_INIT;
+struct ScopedSrwLock {
+    SRWLOCK *lock;
+    explicit ScopedSrwLock(SRWLOCK &m) : lock(&m) { AcquireSRWLockExclusive(lock); }
+    ~ScopedSrwLock() { ReleaseSRWLockExclusive(lock); }
 };
 
 std::atomic<HRESULT> critical_error{S_OK};
@@ -65,12 +80,14 @@ struct EngineCallback : IXAudio2EngineCallback {
 EngineCallback callback;
 IXAudio2 *engine;
 IXAudio2MasteringVoice *master;
+std::atomic<uint32_t> master_speakers{0}; /* cached for the current init attempt; 0 before init and after shutdown */
 IXAudio2SubmixVoice *reverb_voice;
 OutputVoice voices[kVoiceCount];
 VoiceRouting routing[kVoiceCount];
 bool reported_nonzero[kVoiceCount];
 bool routing_reported[kVoiceCount];
-bool attempted, com_initialized, callback_registered, summary_printed, muted;
+bool attempted, com_initialized, callback_registered, summary_printed;
+std::atomic<bool> engine_open{false}, muted{false};
 /* Initialized COM; only this thread may release it. */
 std::atomic<DWORD> owner_thread{0};
 unsigned long long submitted_buffers, submitted_bytes, nonzero_buffers;
@@ -88,10 +105,11 @@ void destroyVoice(OutputVoice &voice)
 
 void releaseOutput()
 {
+    engine_open.store(false, std::memory_order_release);
     for (auto &voice : voices) destroyVoice(voice);
     if (reverb_voice) reverb_voice->DestroyVoice();
     reverb_voice = nullptr;
-    std::memset(routing, 0, sizeof routing);
+    std::memset(static_cast<void *>(routing), 0, sizeof routing);
     std::memset(routing_reported, 0, sizeof routing_reported);
     if (master) master->DestroyVoice();
     recomp_audio_capture_save();
@@ -174,10 +192,12 @@ bool applyDefaultRouting(OutputVoice &voice)
 {
     const uint32_t speakers = recomp_audio_output_speakers();
     if (speakers != 6) return true;
-    /* An unrouted voice sits in front left/right; the other speakers stay silent. */
+    /* An unrouted voice sits in front left/right; the other speakers stay silent.
+       Mono feeds both, as SDL3 does (the hit voices, issue #217). */
     float dry[3 * 6] = {};
     for (uint32_t source = 0; source < voice.channels && source < 2; ++source)
         dry[source + source * voice.channels] = 1.0f;
+    if (voice.channels == 1) dry[1] = 1.0f;
     const HRESULT error = voice.source->SetOutputMatrix(
         master, voice.channels, speakers, dry);
     if (FAILED(error)) {
@@ -185,11 +205,6 @@ bool applyDefaultRouting(OutputVoice &voice)
         return false;
     }
     return true;
-}
-
-bool inRange(float value, float low, float high)
-{
-    return std::isfinite(value) && value >= low && value <= high;
 }
 
 bool queueBuffer(OutputVoice &voice, uint32_t slot, const uint8_t *pcm,
@@ -225,53 +240,29 @@ bool queueBuffer(OutputVoice &voice, uint32_t slot, const uint8_t *pcm,
     return true;
 }
 
-} // namespace
-
-extern "C" uint32_t recomp_audio_output_speakers(void)
-{
-    const char *surround = std::getenv("RECOMP_AUDIO_SURROUND");
-    return surround && std::strcmp(surround, "0") != 0 ? 6u : 2u;
-}
-
-extern "C" int recomp_audio_output_on_owner_thread(void)
-{
-    const DWORD owner = owner_thread.load(std::memory_order_relaxed);
-    return owner == 0 || owner == GetCurrentThreadId();
-}
-
-extern "C" int recomp_audio_output_enabled(void)
+bool enabledLocked()
 {
     return engine != nullptr &&
         !FAILED(critical_error.load(std::memory_order_relaxed));
 }
 
-extern "C" int recomp_audio_output_ready(void)
-{
-    return recomp_audio_output_enabled() || muted;
-}
-
-extern "C" void recomp_audio_output_initialize(void)
+void initializeLocked()
 {
     checkCriticalError();
     if (attempted) return;
     attempted = true;
-    muted = false;
+    muted.store(false, std::memory_order_relaxed);
     owner_thread = GetCurrentThreadId();
+    /* Resolve and cache the speaker count once even if init returns early on
+       mute, invalid gain, or device failure, so voice routing never rescans
+       the environment every frame. */
+    const uint32_t speakers = recomp_audio_output_speakers();
+    master_speakers.store(speakers, std::memory_order_relaxed);
     double gain = 1.0;
-    const char *setting = std::getenv("RECOMP_AUDIO_GAIN");
-    if (setting) {
-        char *end;
-        gain = std::strtod(setting, &end);
-        if (end == setting || *end != '\0' || !std::isfinite(gain) ||
-            gain < 0.0 || gain > 1.0) {
-            std::fprintf(stderr,
-                "[audio-output] muted invalid RECOMP_AUDIO_GAIN (expected 0..1)\n");
-            return;
-        }
-    }
-    if (gain == 0.0) {
-        muted = true;
-        std::fprintf(stderr, "[audio-output] muted RECOMP_AUDIO_GAIN=0\n");
+    const int parsed = recomp_audio_parse_gain(std::getenv("RECOMP_AUDIO_GAIN"), &gain);
+    if (parsed < 0) return;
+    if (parsed == 0) {
+        muted.store(true, std::memory_order_relaxed);
         return;
     }
     HRESULT error = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -294,8 +285,7 @@ extern "C" void recomp_audio_output_initialize(void)
     callback_registered = true;
     /* XAudio2 2.9 derives the mastering channel mask from this count:
        6 selects KSAUDIO_SPEAKER_5POINT1 (FL, FR, C, LFE, BL, BR). */
-    error = engine->CreateMasteringVoice(
-        &master, recomp_audio_output_speakers(), 48000);
+    error = engine->CreateMasteringVoice(&master, speakers, 48000);
     if (FAILED(error)) {
         disableOutput("CreateMasteringVoice", error);
         return;
@@ -305,9 +295,45 @@ extern "C" void recomp_audio_output_initialize(void)
         disableOutput("MasterSetVolume", error);
         return;
     }
+    engine_open.store(true, std::memory_order_release);
     recomp_audio_capture_attach(master);
     std::fprintf(stderr,
         "[audio-output] initialized backend=xaudio2_9 master_gain=%.6f\n", gain);
+}
+
+} // namespace
+
+extern "C" uint32_t recomp_audio_output_speakers(void)
+{
+    /* Voice routing asks many times a frame, and getenv scans the whole
+       environment on Windows; an open output keeps the count it opened with. */
+    const uint32_t open_speakers = master_speakers.load(std::memory_order_relaxed);
+    if (open_speakers != 0u) return open_speakers;
+    const char *surround = std::getenv("RECOMP_AUDIO_SURROUND");
+    return surround && std::strcmp(surround, "0") != 0 ? 6u : 2u;
+}
+
+extern "C" int recomp_audio_output_on_owner_thread(void)
+{
+    const DWORD owner = owner_thread.load(std::memory_order_relaxed);
+    return owner == 0 || owner == GetCurrentThreadId();
+}
+
+extern "C" int recomp_audio_output_enabled(void)
+{
+    return (engine_open.load(std::memory_order_acquire) &&
+        !FAILED(critical_error.load(std::memory_order_relaxed))) ? 1 : 0;
+}
+
+extern "C" int recomp_audio_output_ready(void)
+{
+    return (recomp_audio_output_enabled() || muted.load(std::memory_order_relaxed)) ? 1 : 0;
+}
+
+extern "C" void recomp_audio_output_initialize(void)
+{
+    ScopedSrwLock lock(output_mutex);
+    initializeLocked();
 }
 
 extern "C" void recomp_audio_output_shutdown(void)
@@ -316,10 +342,12 @@ extern "C" void recomp_audio_output_shutdown(void)
         std::fprintf(stderr, "[audio-output] shutdown deferred to owner thread\n");
         return;
     }
+    ScopedSrwLock lock(output_mutex);
     if (summary_printed) return;
     checkCriticalError();
     releaseOutput();
-    muted = false;
+    master_speakers.store(0u, std::memory_order_relaxed);
+    muted.store(false, std::memory_order_relaxed);
     attempted = true;
     summary_printed = true;
     std::fprintf(stderr,
@@ -333,6 +361,7 @@ extern "C" void recomp_audio_output_shutdown(void)
 extern "C" void recomp_audio_output_reset_voice(uint32_t slot)
 {
     if (!recomp_audio_output_on_owner_thread()) return;
+    ScopedSrwLock lock(output_mutex);
     checkCriticalError();
     if (slot < kVoiceCount) {
         destroyVoice(voices[slot]);
@@ -345,20 +374,11 @@ extern "C" int recomp_audio_output_set_reverb(const RecompAudioReverb *parameter
 {
     if (!recomp_audio_output_on_owner_thread() || !parameters) return 0;
     const RecompAudioReverb &p = *parameters;
-    if (p.room < -10000 || p.room > 0 || p.room_hf < -10000 || p.room_hf > 0 ||
-        !inRange(p.room_rolloff, 0.0f, 10.0f) ||
-        !inRange(p.decay_time, 0.1f, 20.0f) ||
-        !inRange(p.decay_hf_ratio, 0.1f, 2.0f) ||
-        p.reflections < -10000 || p.reflections > 1000 ||
-        !inRange(p.reflections_delay, 0.0f, 0.3f) ||
-        p.reverb < -10000 || p.reverb > 2000 ||
-        !inRange(p.reverb_delay, 0.0f, 0.1f) ||
-        !inRange(p.diffusion, 0.0f, 100.0f) ||
-        !inRange(p.density, 0.0f, 100.0f) ||
-        !inRange(p.hf_reference, 20.0f, 20000.0f)) return 0;
-    recomp_audio_output_initialize();
+    if (!recomp_audio_reverb_valid(p)) return 0;
+    ScopedSrwLock lock(output_mutex);
+    initializeLocked();
     if (muted) return 1;
-    if (!recomp_audio_output_enabled()) return 0;
+    if (!enabledLocked()) return 0;
     if (!reverb_voice) {
         IUnknown *reverb = nullptr;
         HRESULT error = XAudio2CreateReverb(&reverb);
@@ -414,24 +434,31 @@ extern "C" int recomp_audio_output_set_voice_routing(uint32_t slot, uint32_t cha
 {
     if (!recomp_audio_output_on_owner_thread() || slot >= kVoiceCount ||
         (channels < 1 || channels > 3) || !dry || !wet) return 0;
+    ScopedSrwLock lock(output_mutex);
+    const uint32_t speakers = recomp_audio_output_speakers();
     VoiceRouting route{};
     route.channels = channels;
-    const uint32_t speakers = recomp_audio_output_speakers();
     bool wet_send = false;
     for (uint32_t i = 0; i < channels * speakers; ++i) {
-        if (!inRange(dry[i], -XAUDIO2_MAX_VOLUME_LEVEL, XAUDIO2_MAX_VOLUME_LEVEL)) return 0;
+        if (!recomp_audio_in_range(dry[i], -XAUDIO2_MAX_VOLUME_LEVEL, XAUDIO2_MAX_VOLUME_LEVEL)) return 0;
         route.dry[i] = dry[i];
     }
     for (uint32_t i = 0; i < channels * 2; ++i) {
-        if (!inRange(wet[i], -XAUDIO2_MAX_VOLUME_LEVEL, XAUDIO2_MAX_VOLUME_LEVEL)) return 0;
+        if (!recomp_audio_in_range(wet[i], -XAUDIO2_MAX_VOLUME_LEVEL, XAUDIO2_MAX_VOLUME_LEVEL)) return 0;
         route.wet[i] = wet[i];
         wet_send |= wet[i] != 0.0f;
     }
-    recomp_audio_output_initialize();
-    if (muted) return 1;
-    if (!recomp_audio_output_enabled() || (wet_send && !reverb_voice)) return 0;
+    initializeLocked();
+    if (muted.load(std::memory_order_relaxed)) return 1;
+    if (!enabledLocked() || (wet_send && !reverb_voice)) return 0;
     OutputVoice &voice = voices[slot];
-    if (voice.source && voice.channels != channels) return 0;
+    /* A suppressed replay can reuse this slot before its next audio arrives;
+       keep the route and let the submit replace the old voice. */
+    if (voice.source && voice.channels != channels) {
+        routing[slot] = route;
+        ++routing_updates;
+        return 1;
+    }
     if (std::memcmp(&routing[slot], &route, sizeof route) == 0) return 1;
     if (voice.source && !applyRouting(voice, route)) return 0;
     routing[slot] = route;
@@ -456,9 +483,9 @@ extern "C" void recomp_audio_output_submit(
     uint32_t sample_rate, uint32_t channels, uint32_t bits_per_sample,
     int32_t volume_hundredth_db)
 {
-    recomp_audio_output_initialize();
-    if (!engine || bytes == 0 ||
-        FAILED(critical_error.load(std::memory_order_relaxed))) return;
+    ScopedSrwLock lock(output_mutex);
+    initializeLocked();
+    if (!enabledLocked() || bytes == 0) return;
     if (slot >= kVoiceCount || !pcm || bytes > kMaxBufferBytes ||
         sample_rate < XAUDIO2_MIN_SAMPLE_RATE ||
         sample_rate > XAUDIO2_MAX_SAMPLE_RATE ||
@@ -501,6 +528,9 @@ extern "C" void recomp_audio_output_submit(
         voice.channels = channels;
         voice.bits_per_sample = bits_per_sample;
         voice.level_ms = kPrerollMs;
+        voice.last_volume_db = 0;
+        voice.last_gain = 1.0f;
+        voice.last_ratio = 1.0f;
         if (routing[slot].channels && !applyRouting(voice, routing[slot])) return;
         if (!routing[slot].channels && !applyDefaultRouting(voice)) return;
         error = voice.source->Start();
@@ -511,20 +541,28 @@ extern "C" void recomp_audio_output_submit(
         }
     }
 
-    if (volume_hundredth_db < -10000) volume_hundredth_db = -10000;
-    if (volume_hundredth_db > 0) volume_hundredth_db = 0;
-    const float gain = volume_hundredth_db == -10000 ? 0.0f :
-        std::pow(10.0f, volume_hundredth_db / 2000.0f);
-    HRESULT error = voice.source->SetVolume(gain);
-    if (FAILED(error)) {
-        dropBuffer(slot, "volume");
-        disableOutput("SetVolume", error);
-        return;
+    volume_hundredth_db = recomp_audio_clamp_volume_db(volume_hundredth_db);
+    float gain = voice.last_gain;
+    if (volume_hundredth_db != voice.last_volume_db) {
+        gain = recomp_audio_db_to_gain(volume_hundredth_db);
+        const HRESULT error = voice.source->SetVolume(gain);
+        if (FAILED(error)) {
+            dropBuffer(slot, "volume");
+            disableOutput("SetVolume", error);
+            return;
+        }
+        voice.last_volume_db = volume_hundredth_db;
+        voice.last_gain = gain;
     }
     XAUDIO2_VOICE_STATE state{};
     voice.source->GetState(&state, 0);
     const bool starved = state.BuffersQueued == 0;
-    if (starved && voice.queued > 0) ++underruns;
+    if (starved && voice.queued > 0) {
+        ++underruns;
+        // Rate-limited like dropBuffer so an underrun storm does not stall the 5 ms pump.
+        if (underruns <= 8 || (underruns & (underruns - 1)) == 0)
+            std::fprintf(stderr, "[audio-output] underrun=%llu slot=%u\n", underruns, slot);
+    }
     /* BuffersQueued includes the active buffer; only retire the FIFO prefix. */
     while (voice.queued > state.BuffersQueued) {
         voice.front = (voice.front + 1) % kQueueSize;
@@ -545,30 +583,20 @@ extern "C" void recomp_audio_output_submit(
         dropBuffer(slot, "too-far-ahead", queued_ms);
         return;
     }
-    voice.level_ms += (queued_ms - voice.level_ms) / 16.0f; /* smooths pump jitter */
-    float ratio = 1.0f + (voice.level_ms - kPrerollMs) / 10000.0f;
-    if (ratio < 1.0f - kRateTrim) ratio = 1.0f - kRateTrim;
-    if (ratio > 1.0f + kRateTrim) ratio = 1.0f + kRateTrim;
-    error = voice.source->SetFrequencyRatio(ratio);
-    if (FAILED(error)) {
-        dropBuffer(slot, "rate");
-        disableOutput("SetFrequencyRatio", error);
-        return;
+    const float ratio = recomp_audio_rate_trim(voice.level_ms, queued_ms, kPrerollMs, kRateTrim);
+    if (std::fabs(ratio - voice.last_ratio) >= 0.0001f) {
+        const HRESULT error = voice.source->SetFrequencyRatio(ratio);
+        if (FAILED(error)) {
+            dropBuffer(slot, "rate");
+            disableOutput("SetFrequencyRatio", error);
+            return;
+        }
+        voice.last_ratio = ratio;
     }
     if (!queueBuffer(voice, slot, pcm, bytes, silence)) return;
     ++submitted_buffers;
     submitted_bytes += bytes;
-    bool nonzero = false;
-    if (bits_per_sample == 32) {
-        for (uint32_t i = 0; i < bytes && !nonzero; i += sizeof(float)) {
-            float sample;
-            std::memcpy(&sample, pcm + i, sizeof sample);
-            nonzero = sample != 0.0f;
-        }
-    } else {
-        for (uint32_t i = 0; i < bytes && !nonzero; ++i)
-            nonzero = pcm[i] != silence;
-    }
+    const bool nonzero = recomp_audio_has_nonzero(pcm, bytes, bits_per_sample);
     if (nonzero) ++nonzero_buffers;
     if (submitted_buffers == 1 || (nonzero && !reported_nonzero[slot])) {
         std::fprintf(stderr,

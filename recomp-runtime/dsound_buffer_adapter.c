@@ -6,6 +6,7 @@
 #include "dsound_effects_adapter.h"
 #include "dsound_hrtf.h"
 #include "audio_output.h"
+#include "host_time.h"
 #include "xbox_adpcm.h"
 #include "xapi_time_adapter.h"
 #include "kernel_abi.h"
@@ -43,14 +44,33 @@ typedef struct Buffer {
     RecompHrtfVoice hrtf;
     /* When the span the game last filled finishes playing; Unlock commits Lock's estimate. */
     uint64_t filled_until_ms, locked_until_ms;
+    /* Decoded bytes written before Play: CRI fills its ring, then plays it. */
+    uint32_t prefill_bytes;
+    /* Names each restart of this buffer's playback for heard[]. */
+    uint32_t generation;
 } Buffer;
 static Buffer buffers[BUFFER_COUNT];
+/* On the frame-locked clock, host output's own place in each buffer, on the
+   real clock (heard_span). Outside the rollback state: what was heard stays heard. */
+typedef struct Heard {
+    RecompDsoundBufferModel model;
+    RecompHrtfVoice hrtf;
+    uint32_t identity, generation;
+} Heard;
+static Heard heard[BUFFER_COUNT];
+/* Names each buffer created in a slot for heard[]. Outside the rollback state,
+   so a create run again gets a new name and SyncTest sees the same buffers. */
+static uint32_t identity[BUFFER_COUNT], identities;
+/* Host-only flag set when reset_output or dispose runs during suppressed hidden
+   frames, so a same-generation rollback restart still flushes stale host PCM. */
+static bool hidden_reset[BUFFER_COUNT];
 static void update_3d(Buffer *buffer);
 #if defined(RECOMP_DSOUND_QUERY_PUMP_MS) && !defined(RECOMP_DSOUND_TEST_CLOCK)
 static void pump_query(Buffer *buffer, uint64_t now);
 #else
-#define pump_query(buffer, now) pump((buffer), (now), false)
+#define pump_query(buffer, now) pump_one((buffer), (now))
 #endif
+static void apply_routing(Buffer *buffer);
 
 /* Guards buffers[] and host output calls shared with the output pump thread.
    Never held across generated code. Synthetic tests are single-threaded and
@@ -114,34 +134,114 @@ static uint64_t game_pump_ms;
 
 /* Rollback copies every buffer, and muting covers a re-simulated frame; both
    take the output lock so the pump thread never sees half a restore. */
-size_t recomp_dsound_buffer_state_size(void) { return sizeof buffers; }
+/* The snapshot packs the live buffers: a header, then per buffer its slot, whether
+   its HRTF voice follows, the Buffer bytes before the voice, the voice (only when
+   not all zero, as in a 2D buffer) and the bytes after it. Dead slots are zero. */
+typedef struct BufferHead { uint32_t count, used; } BufferHead;
+enum {
+    VOICE_OFFSET = offsetof(Buffer, hrtf),
+    AFTER_VOICE = VOICE_OFFSET + sizeof(RecompHrtfVoice),
+    RECORD_HEAD = 2 * sizeof(uint32_t),
+};
+size_t recomp_dsound_buffer_state_size(void)
+{
+    return sizeof(BufferHead) + BUFFER_COUNT * (RECORD_HEAD + sizeof(Buffer));
+}
 void recomp_dsound_buffer_state_save(void *state)
 {
+    static const RecompHrtfVoice silent;
+    uint8_t *out = state, *at = out + sizeof(BufferHead);
+    uint32_t count = 0u;
     recomp_dsound_output_lock();
-    memcpy(state, buffers, sizeof buffers);
+    for (uint32_t slot = 0u; slot < BUFFER_COUNT; ++slot) {
+        const Buffer *buffer = &buffers[slot];
+        if (!buffer->root) continue;
+        const uint32_t record[2] = {slot, memcmp(&buffer->hrtf, &silent, sizeof silent) != 0};
+        memcpy(at, record, sizeof record), at += sizeof record;
+        memcpy(at, buffer, VOICE_OFFSET), at += VOICE_OFFSET;
+        if (record[1]) memcpy(at, &buffer->hrtf, sizeof buffer->hrtf), at += sizeof buffer->hrtf;
+        memcpy(at, (const uint8_t *)buffer + AFTER_VOICE, sizeof *buffer - AFTER_VOICE);
+        at += sizeof *buffer - AFTER_VOICE;
+        ++count;
+    }
     recomp_dsound_output_unlock();
+    const BufferHead head = {count, (uint32_t)(at - out - sizeof head)};
+    memcpy(out, &head, sizeof head);
 }
 void recomp_dsound_buffer_state_restore(const void *state)
 {
+    const uint8_t *at = (const uint8_t *)state + sizeof(BufferHead);
+    BufferHead head;
+    bool saved[BUFFER_COUNT] = {false};
+    memcpy(&head, state, sizeof head);
     recomp_dsound_output_lock();
-    memcpy(buffers, state, sizeof buffers);
+    for (uint32_t i = 0u; i < head.count; ++i) {
+        uint32_t record[2];
+        memcpy(record, at, sizeof record), at += sizeof record;
+        Buffer *buffer = &buffers[record[0]];
+        saved[record[0]] = true;
+        memcpy(buffer, at, VOICE_OFFSET), at += VOICE_OFFSET;
+        if (record[1]) memcpy(&buffer->hrtf, at, sizeof buffer->hrtf), at += sizeof buffer->hrtf;
+        else memset(&buffer->hrtf, 0, sizeof buffer->hrtf);
+        memcpy((uint8_t *)buffer + AFTER_VOICE, at, sizeof *buffer - AFTER_VOICE);
+        at += sizeof *buffer - AFTER_VOICE;
+    }
+    for (uint32_t slot = 0u; slot < BUFFER_COUNT; ++slot)
+        if (!saved[slot] && buffers[slot].root) memset(&buffers[slot], 0, sizeof buffers[slot]);
     recomp_dsound_output_unlock();
+}
+/* SyncTest: bytes past the packed part are stale. */
+bool recomp_dsound_buffer_state_equal(const void *left, const void *right, size_t size)
+{
+    BufferHead head;
+    (void)size;
+    memcpy(&head, left, sizeof head);
+    return memcmp(left, right, sizeof head + head.used) == 0;
 }
 
 static bool output_suppressed; /* read and written only under the output lock */
-static bool game_thread_pump;  /* read and written only under the output lock */
+static bool output_muted;      /* the Jukebox plays over the game; under the output lock too */
+static bool frame_clock;       /* read and written only under the output lock */
 
 void recomp_dsound_buffer_set_output_suppressed(bool suppressed)
 {
     recomp_dsound_output_lock();
+    const bool resuming = output_suppressed && !suppressed;
     output_suppressed = suppressed;
+    /* Reconcile voices after a rollback's hidden rerun frames: any slot whose
+       generation, identity, or hidden-frame reset diverged from what host output
+       last heard drops its stale host PCM queue, and every live slot re-applies
+       its restored routing on this owner thread. Unchanged voices keep playing. */
+    if (resuming && frame_clock) {
+        for (uint32_t slot = 0u; slot < BUFFER_COUNT; ++slot) {
+            const bool had_hidden_reset = hidden_reset[slot];
+            hidden_reset[slot] = false;
+            const bool alive = buffers[slot].root != 0u;
+            if (heard[slot].identity != 0u &&
+                (!alive || had_hidden_reset || heard[slot].identity != identity[slot] ||
+                    heard[slot].generation != buffers[slot].generation)) {
+                recomp_audio_output_reset_voice(slot);
+                heard[slot].identity = 0u;
+            }
+            if (alive) apply_routing(&buffers[slot]);
+        }
+    } else if (!suppressed) {
+        memset(hidden_reset, 0, sizeof hidden_reset);
+    }
     recomp_dsound_output_unlock();
 }
 
-void recomp_dsound_buffer_set_game_thread_pump(bool only)
+void recomp_dsound_buffer_set_output_muted(bool muted)
 {
     recomp_dsound_output_lock();
-    game_thread_pump = only;
+    output_muted = muted;
+    recomp_dsound_output_unlock();
+}
+
+void recomp_dsound_buffer_set_frame_clock(bool locked)
+{
+    recomp_dsound_output_lock();
+    frame_clock = locked;
     recomp_dsound_output_unlock();
 }
 
@@ -178,6 +278,17 @@ static uint64_t now_ms(void)
     return recomp_test_dsound_now_ms();
 #else
     return recomp_xapi_performance_counter() / 1000000u;
+#endif
+}
+
+/* The host's own clock, which the frame-locked guest clock never replaces. */
+static uint64_t wall_ms(void)
+{
+#ifdef RECOMP_DSOUND_TEST_CLOCK
+    uint64_t recomp_test_dsound_wall_ms(void);
+    return recomp_test_dsound_wall_ms();
+#else
+    return recomp_host_monotonic_ms_u64();
 #endif
 }
 
@@ -282,15 +393,18 @@ static void apply_routing(Buffer *buffer)
     }
 }
 
-void recomp_dsound_buffers_refresh_routing(void)
+static void refresh_routing(bool only_3d)
 {
     recomp_dsound_output_lock();
-    for (uint32_t i = 0u; i < BUFFER_COUNT; ++i) if (buffers[i].root) {
+    for (uint32_t i = 0u; i < BUFFER_COUNT; ++i) if (buffers[i].root && (!only_3d || buffers[i].is3d)) {
         update_3d(&buffers[i]);
         apply_routing(&buffers[i]);
     }
     recomp_dsound_output_unlock();
 }
+
+void recomp_dsound_buffers_refresh_routing(void) { refresh_routing(false); }
+void recomp_dsound_buffers_refresh_3d(void) { refresh_routing(true); }
 
 static uint32_t read_mix(RecompDsoundMixModel *mix, uint32_t address, bool replace, bool is3d)
 {
@@ -336,18 +450,152 @@ static void reset_output(Buffer *buffer)
 {
     /* Host voices belong to the frames the game keeps; a speculative run-ahead
        frame resetting one would discard audio those frames queued. */
-    if (!output_suppressed) recomp_audio_output_reset_voice((uint32_t)(buffer - buffers));
+    const uint32_t slot = (uint32_t)(buffer - buffers);
+    if (!output_suppressed) recomp_audio_output_reset_voice(slot);
+    else hidden_reset[slot] = true;
     const RecompHrtfFilter filter = buffer->hrtf.filter;
     buffer->hrtf = (RecompHrtfVoice){.filter = filter, .rendered = filter};
     buffer->filled_until_ms = buffer->locked_until_ms = 0u;
+    ++buffer->generation;
     /* The backend accepts routing only from its owner thread, so it is set here
        and on every change, never by the pump thread. */
     apply_routing(buffer);
 }
 
+static uint64_t bytes_for_ms(const RecompDsoundBufferModel *model, uint64_t ms)
+{
+    return ms * model->sample_rate / 1000u * model->block_align;
+}
+
+/* How far host output may run ahead of the guest's play cursor, and fall
+   behind it. The lead covers one ring fill (300 ms in the stall test), so a
+   guest stall keeps feeding the device, yet a stalled output cannot drift a
+   whole fill (360-740 ms on CRI's rings) ahead of the picture. */
+enum { HEARD_AHEAD_MS = 300u, HEARD_BEHIND_MS = 100u, HEARD_RESUME_MS = 50u };
+
+/* Puts output `past` bytes beyond the guest's cursor. A ring that falls
+   behind resumes this far past the cursor, inside the game's last Lock: guest
+   time runs up to the presenter's two queued frames ahead of real time, and a
+   ring the game refills every frame (CRI's announcer) has already rewritten
+   what lies behind its cursor. Output put on the cursor fell behind it within
+   a frame and skipped 3-6 times a line; three frames past it stays ahead. */
+static void resume_past(Heard *h, const RecompDsoundBufferModel *guest, uint64_t past)
+{
+    uint64_t at = (uint64_t)guest->cursor_bytes + past;
+    const uint64_t span = guest->loop_end_bytes - guest->loop_start_bytes;
+    if (span != 0u && guest->cursor_bytes >= guest->loop_start_bytes && at >= guest->loop_end_bytes)
+        at = guest->loop_start_bytes + (at - guest->loop_end_bytes) % span;
+    h->model.cursor_bytes = (uint32_t)at;
+    h->model.frame_remainder = guest->frame_remainder;
+}
+
+/* The span host output plays next on the frame-locked clock. The guest's
+   cursor follows guest time, which falls behind when frames run slow and
+   jumps when the game waits; output plays real time from its own place
+   instead, near that cursor: ahead into data the game has written (a
+   one-shot to its end, a timed ring to its last Lock), behind while the data
+   is still there. Past either bound it waits, or skips to the guest's cursor
+   (a ring to just past it).
+   The pump thread reads a copy of the guest model, which only the game thread moves. */
+static uint32_t heard_span(Buffer *buffer, uint64_t now, uint64_t wall, bool background, uint32_t *offset)
+{
+    Heard *h = &heard[buffer - buffers];
+    RecompDsoundBufferModel copy = buffer->model, *guest = background ? &copy : &buffer->model;
+    recomp_dsound_buffer_cursor(guest, now);
+    /* A re-simulated frame neither plays nor moves output, which resumes at real time. */
+    if (output_suppressed) return 0u;
+    if (h->identity != identity[buffer - buffers] || h->generation != buffer->generation ||
+        h->model.size_bytes != guest->size_bytes || h->model.block_align != guest->block_align ||
+        h->model.loop_start_bytes != guest->loop_start_bytes ||
+        h->model.loop_end_bytes != guest->loop_end_bytes || h->model.play_flags != guest->play_flags) {
+        h->identity = identity[buffer - buffers];
+        h->generation = buffer->generation;
+        h->model = *guest;
+        h->model.last_ms = wall;
+        /* A ring the game filled before Play starts where a trailing ring
+           resumes, three frames past the cursor. Output put on the cursor
+           trailed it, guest time running ahead of real time; once CRI's refills
+           filled the ring, what lay behind the cursor was already rewritten and
+           output skipped 55 ms mid-line. Those 50 ms now come off the line's
+           lead-in. */
+        if (guest->playing && buffer->prefill_bytes != 0u && (guest->play_flags & RECOMP_DSOUND_PLAY_LOOPING) &&
+            guest->loop_start_bytes == 0u && guest->loop_end_bytes == guest->size_bytes) {
+            const uint64_t want = bytes_for_ms(guest, HEARD_RESUME_MS);
+            const uint64_t cap = buffer->prefill_bytes < guest->size_bytes ? buffer->prefill_bytes : guest->size_bytes;
+            const uint64_t past = want < cap ? want : cap - cap % guest->block_align;
+            if (past != 0u) resume_past(h, guest, past);
+        }
+        h->hrtf = (RecompHrtfVoice){.filter = buffer->hrtf.filter, .rendered = buffer->hrtf.filter};
+        return 0u;
+    }
+    /* A one-shot the guest finished plays on to its own end; a stop starts a new generation. */
+    if (!guest->playing && (guest->play_flags & RECOMP_DSOUND_PLAY_LOOPING)) h->model.playing = 0u;
+    if (!h->model.playing || wall < h->model.last_ms + 10u) return 0u;
+    h->model.sample_rate = guest->sample_rate; /* a pitch change plays on from here */
+    const bool looping = (guest->play_flags & RECOMP_DSOUND_PLAY_LOOPING) != 0u;
+    /* An untimed loop holds the same data on every lap. */
+    if (looping && !buffer->filled_until_ms) return recomp_dsound_buffer_consume(&h->model, wall, offset);
+    /* After a mute or stall a ring resumes at the guest's cursor, at real time;
+       its own place would have run on into data not yet written. */
+    if (looping && wall > h->model.last_ms + HEARD_BEHIND_MS) {
+        h->model.cursor_bytes = guest->cursor_bytes;
+        h->model.frame_remainder = guest->frame_remainder;
+        h->model.last_ms = wall;
+        return 0u;
+    }
+    const uint32_t start = recomp_dsound_buffer_cursor(&h->model, h->model.last_ms);
+    uint64_t ahead = 0u, behind = bytes_for_ms(guest, HEARD_BEHIND_MS), span = 0u;
+    int64_t place = (int64_t)start - guest->cursor_bytes;
+    if (looping) {
+        /* A ring holds its last Lock ahead of the cursor; the next one reuses
+           the oldest data behind it, assumed at most a quarter of the ring.
+           Output plays into that last Lock, up to HEARD_AHEAD_MS ahead: a
+           guest stall (a slow frame, a load, or a wait for the other player)
+           freezes guest time, and the old 50 ms bound stopped feeding the
+           device while the ring still held hundreds of milliseconds, draining
+           the queue and cutting the voices it carries. Past the bound output
+           waits for the cursor instead of running a whole fill ahead. */
+        span = guest->loop_end_bytes - guest->loop_start_bytes;
+        const uint64_t lead = bytes_for_ms(guest, buffer->filled_until_ms > now ? buffer->filled_until_ms - now : 0u);
+        const uint64_t kept = span - span / 4u > lead ? span - span / 4u - lead : 0u;
+        ahead = bytes_for_ms(guest, HEARD_AHEAD_MS);
+        if (ahead > lead) ahead = lead;
+        if (ahead > span) ahead = span;
+        if (behind > kept) behind = kept;
+        if (start >= guest->loop_start_bytes && guest->cursor_bytes >= guest->loop_start_bytes) {
+            const uint64_t forward = ((uint64_t)start + span - guest->cursor_bytes) % span;
+            const uint64_t mid = span > ahead + behind ? (span - ahead - behind) / 2u : 0u;
+            place = forward <= ahead + mid ? (int64_t)forward : (int64_t)forward - (int64_t)span;
+        }
+    }
+    /* A ring too full to trail its cursor by a frame step moves past it as
+       soon as it trails at all, near the line's start, instead of mid-word. */
+    const uint64_t resume = looping ? bytes_for_ms(guest, HEARD_RESUME_MS) : 0u;
+    if (place < -(int64_t)behind || (behind < resume && place < 0)) {
+        const uint64_t past = resume < ahead ? resume : ahead - ahead % guest->block_align;
+        if (past != 0u) fprintf(stderr, "recomp dsound: ring %u moved %lld ms past the cursor\n",
+            (unsigned)(buffer - buffers), (long long)(((int64_t)past - place) * 1000 / (int64_t)bytes_for_ms(guest, 1000u)));
+        resume_past(h, guest, past);
+        place = (int64_t)past;
+    }
+    uint32_t bytes = recomp_dsound_buffer_consume(&h->model, wall, offset);
+    if (!looping) return bytes; /* a one-shot plays on to its end */
+    const uint64_t room = place < 0 ? ahead + (uint64_t)-place : (uint64_t)place < ahead ? ahead - (uint64_t)place : 0u;
+    if (bytes > room) {
+        bytes = (uint32_t)(room - room % guest->block_align);
+        uint64_t end = (uint64_t)*offset + bytes;
+        if (end >= guest->loop_end_bytes) end = guest->loop_start_bytes + (end - guest->loop_end_bytes) % span;
+        h->model.cursor_bytes = (uint32_t)end;
+        h->model.frame_remainder = 0u;
+    }
+    return bytes;
+}
+
+static void output_span(Buffer *buffer, uint32_t offset, uint32_t bytes, bool background);
+
 /* Copies the cursor's span up to now into host output. The pump thread
    (background) batches >= 10 ms and leaves failures to the game thread. */
-static void pump(Buffer *buffer, uint64_t now, bool background)
+static void pump(Buffer *buffer, uint64_t now, uint64_t wall, bool background)
 {
     if (!recomp_audio_output_ready()) {
         if (background) return;
@@ -355,19 +603,39 @@ static void pump(Buffer *buffer, uint64_t now, bool background)
     }
     /* Every game-thread call counts, so a loop started by Play is not capped behind its start. */
     if (!background) game_pump_ms = now;
-    if (!buffer->model.playing || !buffer->pcm) return;
-    /* A stalled game cannot refill a ring: play what its last Lock filled, and
-       at least 100 ms, then go quiet; past that the ring would replay audio
-       already heard. */
-    if (background && (buffer->model.play_flags & RECOMP_DSOUND_PLAY_LOOPING)) {
-        uint64_t limit = game_pump_ms + 100u;
-        if (buffer->filled_until_ms > limit) limit = buffer->filled_until_ms;
-        if (now > limit) now = limit;
+    const uint32_t slot = (uint32_t)(buffer - buffers);
+    if (!buffer->pcm || !(buffer->model.playing || (frame_clock && heard[slot].model.playing))) return;
+    uint32_t offset = 0u, bytes;
+    if (frame_clock) bytes = heard_span(buffer, now, wall, background, &offset);
+    else {
+        /* A stalled game cannot refill a ring: play what its last Lock filled, and
+           at least 100 ms, then go quiet; past that the ring would replay audio
+           already heard. */
+        if (background && (buffer->model.play_flags & RECOMP_DSOUND_PLAY_LOOPING)) {
+            uint64_t limit = game_pump_ms + 100u;
+            if (buffer->filled_until_ms > limit) limit = buffer->filled_until_ms;
+            if (now > limit) now = limit;
+        }
+        if (background && now < buffer->model.last_ms + 10u) return;
+        bytes = recomp_dsound_buffer_consume(&buffer->model, now, &offset);
     }
-    if (background && now < buffer->model.last_ms + 10u) return;
-    uint32_t offset = 0u;
-    uint32_t bytes = recomp_dsound_buffer_consume(&buffer->model, now, &offset);
-    if (!bytes) return;
+    if (bytes) output_span(buffer, offset, bytes, background);
+}
+
+static void pump_one(Buffer *buffer, uint64_t now)
+{
+    pump(buffer, now, frame_clock ? wall_ms() : 0u, false);
+}
+
+/* Apart from pump, so a call with nothing to play skips probing this 80 KB stack frame. */
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void output_span(Buffer *buffer, uint32_t offset, uint32_t bytes, bool background)
+{
+    const uint32_t slot = (uint32_t)(buffer - buffers);
     int16_t samples[40000];
     uint8_t *pcm = (uint8_t *)samples;
     const char *failure = bytes > sizeof samples ? "dsound:buffer-output-size" : NULL;
@@ -396,14 +664,17 @@ static void pump(Buffer *buffer, uint64_t now, bool background)
     }
     if (failure) {
         if (!background) recomp_stop(2, "%s", failure);
-        buffer->model.playing = 0u;
+        if (frame_clock) heard[slot].model.playing = 0u;
+        else buffer->model.playing = 0u;
         pump_failure = failure;
         return;
     }
-    const uint32_t slot = (uint32_t)(buffer - buffers);
+    /* On the frame-locked clock the ears' state follows output, not the guest. */
+    RecompHrtfVoice *voice = frame_clock ? &heard[slot].hrtf : &buffer->hrtf;
+    voice->filter = buffer->hrtf.filter;
     if (!buffer->is3d && !output_suppressed) {
         recomp_audio_output_submit(slot, pcm, bytes, buffer->model.sample_rate, buffer->channels,
-            buffer->format == 0x69u ? 16u : buffer->bits, buffer->volume);
+            buffer->format == 0x69u ? 16u : buffer->bits, output_muted ? -10000 : buffer->volume);
     }
     /* The APU filters 3D voices at 48 kHz; pieces keep each submission in bounds. */
     static float ears[3u * 20000u];
@@ -411,10 +682,10 @@ static void pump(Buffer *buffer, uint64_t now, bool background)
     if (!limit) limit = 1u;
     for (uint32_t done = 0u, frames = buffer->is3d ? bytes / 2u : 0u; done < frames;) {
         uint32_t piece = frames - done < limit ? frames - done : limit;
-        uint32_t rendered = recomp_hrtf_render(&buffer->hrtf, samples + done, piece,
+        uint32_t rendered = recomp_hrtf_render(voice, samples + done, piece,
             buffer->model.sample_rate, ears, 20000u);
-        if (rendered && !output_suppressed) recomp_audio_output_submit(slot, (const uint8_t *)ears, rendered * 12u,
-            RECOMP_HRTF_RATE, 3u, 32u, buffer->volume);
+        if (rendered && !output_suppressed) recomp_audio_output_submit(slot, (const uint8_t *)(const void *)ears, rendered * 12u,
+            RECOMP_HRTF_RATE, 3u, 32u, output_muted ? -10000 : buffer->volume);
         done += piece;
     }
     if (!background && !recomp_audio_output_ready()) recomp_stop(2, "dsound:audio-output-failed");
@@ -471,9 +742,12 @@ static void update_3d(Buffer *buffer)
     const float v = buffer->distance_factor * u;
     buffer->doppler = v == 0.0f ? 0 : !(v < 342.0f) ? -32767 : !(v > -342.0f) ? 4096
         : (int32_t)lrintf(4096.0f * log2f(1.0f - v * 0.0029239766f));
-    if (buffer->size && buffer->model.sample_rate != pitch_hz(buffer)) {
-        recomp_dsound_buffer_set_frequency(&buffer->model, pitch_hz(buffer), now_ms());
-        buffer->filled_until_ms = buffer->locked_until_ms = 0u; /* timed at the old rate */
+    if (buffer->size) {
+        const uint32_t next_rate = pitch_hz(buffer);
+        if (buffer->model.sample_rate != next_rate) {
+            recomp_dsound_buffer_set_frequency(&buffer->model, next_rate, now_ms());
+            buffer->filled_until_ms = buffer->locked_until_ms = 0u; /* timed at the old rate */
+        }
     }
 }
 
@@ -481,10 +755,14 @@ void recomp_dsound_buffers_pump(void)
 {
     recomp_dsound_output_lock();
     if (pump_failure) recomp_stop(2, "%s", pump_failure);
-    uint64_t now = now_ms();
+    const uint64_t now = now_ms(), wall = frame_clock ? wall_ms() : 0u;
     /* DirectSoundDoWork, once a frame: with the pump thread keeping up, the
-       buffers it ran recently are left to it (pump_query). */
-    for (uint32_t i = 0; i < BUFFER_COUNT; ++i) if (buffers[i].root) pump_query(&buffers[i], now);
+       buffers it ran recently are left to it (pump_query, doa2u-nx). */
+    for (uint32_t i = 0u; i < BUFFER_COUNT; ++i) {
+        if (!buffers[i].root) continue;
+        if (frame_clock) pump(&buffers[i], now, wall, false);
+        else pump_query(&buffers[i], now);
+    }
     recomp_dsound_output_unlock();
 }
 
@@ -503,9 +781,9 @@ static bool pump_pass(void)
     const uint64_t pass_start = stats_now_ns();
 #endif
     const bool running = !pump_stopping;
-    if (running && !game_thread_pump) {
-        const uint64_t now = now_ms();
-        for (uint32_t i = 0; i < BUFFER_COUNT; ++i) if (buffers[i].root) pump(&buffers[i], now, true);
+    if (running) {
+        const uint64_t now = now_ms(), wall = frame_clock ? wall_ms() : 0u;
+        for (uint32_t i = 0u; i < BUFFER_COUNT; ++i) if (buffers[i].root) pump(&buffers[i], now, wall, true);
     }
 #ifdef RECOMP_DSOUND_LOCK_STATS
     const uint64_t pass_ns = stats_now_ns() - pass_start;
@@ -565,7 +843,9 @@ static void start_pump(void)
 
 static void dispose(Buffer *buffer)
 {
-    if (!output_suppressed) recomp_audio_output_reset_voice((uint32_t)(buffer - buffers));
+    const uint32_t slot = (uint32_t)(buffer - buffers);
+    if (!output_suppressed) recomp_audio_output_reset_voice(slot);
+    else hidden_reset[slot] = true;
     if (buffer->owned) recomp_kernel_free_pool(buffer->owned);
     if (buffer->settings) recomp_kernel_free_pool(buffer->settings);
     if (buffer->root) recomp_kernel_free_pool(buffer->root);
@@ -578,6 +858,7 @@ void recomp_dsound_buffers_reset(void)
     if (output_lock_held()) { pump_stopping = true; return; }
     recomp_dsound_output_lock();
     pump_stopping = true;
+    memset(hidden_reset, 0, sizeof hidden_reset);
     for (uint32_t i = 0; i < BUFFER_COUNT; ++i) if (buffers[i].root) {
         dispose(&buffers[i]);
         recomp_dsound_device_release_owner();
@@ -625,7 +906,7 @@ static uint32_t set_data(Buffer *buffer, uint32_t data, uint32_t size)
         if (!storage) { recomp_kernel_free_pool(owned); return RECOMP_DSOUND_OUT_OF_MEMORY; }
         memset(storage, buffer->format == 1u && buffer->bits == 8u ? 0x80 : 0, size);
     }
-    pump(buffer, now_ms(), false);
+    pump_one(buffer, now_ms());
     reset_output(buffer);
     if (buffer->owned) recomp_kernel_free_pool(buffer->owned);
     buffer->owned = owned;
@@ -634,6 +915,9 @@ static uint32_t set_data(Buffer *buffer, uint32_t data, uint32_t size)
     buffer->size = size;
     buffer->pcm = size ? span(data, size) : NULL;
     buffer->model = (RecompDsoundBufferModel){0};
+    buffer->filled_until_ms = 0u;
+    buffer->locked_until_ms = 0u;
+    buffer->prefill_bytes = 0u;
     if (size) recomp_dsound_buffer_configure(&buffer->model, decoded_bytes(buffer, size),
         pitch_hz(buffer), buffer->channels * (buffer->format == 0x69u ? 2u : buffer->bits / 8u), now_ms());
     write32(buffer->settings + 8u, buffer->flags | (owned ? 0x80000000u : 0u));
@@ -683,6 +967,7 @@ static void create_buffer_locked(void)
     while (slot < BUFFER_COUNT && buffers[slot].root) ++slot;
     if (slot == BUFFER_COUNT) { kernel_return(4u, RECOMP_DSOUND_OUT_OF_MEMORY); return; }
     Buffer *buffer = &buffers[slot];
+    identity[slot] = ++identities;
     *buffer = (Buffer){.root = recomp_kernel_allocate_pool(ROOT_SIZE),
         .settings = recomp_kernel_allocate_pool(SETTINGS_SIZE), .references = 1u,
         .flags = desc[1], .format = tag, .channels = channels, .bits = bits, .align = align,
@@ -739,16 +1024,16 @@ enum Operation { RELEASE, DATA, LOCK, UNLOCK, PLAY, STOP, STOP_EX, STATUS, POSIT
    buffer's last pump answers from that state and leaves the audio to the
    pump thread; Play, Stop, Seek and the rest still pump at once. The pump
    thread runs every 5 ms and pumps a buffer once 10 ms have passed, so a
-   limit under 15 ms would still leave most polls pumping. */
-static void pump(Buffer *buffer, uint64_t now, bool background);
+   limit under 15 ms would still leave most polls pumping. With the frame
+   clock (0.7's heard spans) every call pumps, as upstream. */
 static void pump_query(Buffer *buffer, uint64_t now)
 {
-    if (pump_started && !game_thread_pump && recomp_audio_output_ready() &&
+    if (!frame_clock && pump_started && recomp_audio_output_ready() &&
         now < buffer->model.last_ms + RECOMP_DSOUND_QUERY_PUMP_MS) {
         game_pump_ms = now;
         return;
     }
-    pump(buffer, now, false);
+    pump_one(buffer, now);
 }
 #endif
 
@@ -788,7 +1073,7 @@ static void buffer_call(enum Operation operation, uint32_t arguments)
         uint32_t p1 = kernel_arg(4u), n1 = kernel_arg(5u), p2 = kernel_arg(6u), n2 = kernel_arg(7u);
         if (!span(p1, 4u) || !span(n1, 4u) || (p2 && !span(p2, 4u)) ||
             (n2 && !span(n2, 4u)) || (!p2 != !n2)) { result = RECOMP_DSOUND_POINTER_ERROR; break; }
-        pump(buffer, now, false);
+        pump_one(buffer, now);
         if (flags & 1u) value = source_cursor(buffer);
         if (flags & 2u) bytes = size;
         if (!size || value >= size || !bytes || bytes > size || (flags & ~3u) ||
@@ -811,14 +1096,23 @@ static void buffer_call(enum Operation operation, uint32_t arguments)
         if (!buffer->size || offset < data || offset >= data + buffer->size ||
             size > data + buffer->size - offset || second_size > buffer->size - size ||
             (second_size && (offset + size != data + buffer->size || canonical(second) != data))) result = RECOMP_DSOUND_INVALID_PARAM;
-        else buffer->filled_until_ms = buffer->locked_until_ms;
+        else {
+            buffer->filled_until_ms = buffer->locked_until_ms;
+            if (!buffer->model.playing) {
+                const uint32_t written = second_size ? size + second_size : (offset - data) + size;
+                const uint32_t decoded = decoded_bytes(buffer, written);
+                if (decoded > buffer->prefill_bytes) buffer->prefill_bytes = decoded;
+            } else {
+                buffer->prefill_bytes = 0u;
+            }
+        }
         buffer->locked_until_ms = 0u;
         break;
     }
     case PLAY: {
         uint32_t flags = kernel_arg(4u);
         if (flags & ~3u) recomp_stop(2, "dsound:buffer-play-flags-unbound:%08x", flags);
-        pump(buffer, now, false);
+        pump_one(buffer, now);
         uint32_t continuing = buffer->model.playing && !(flags & RECOMP_DSOUND_PLAY_FROMSTART);
         result = recomp_dsound_buffer_play(&buffer->model, flags, now);
         if (!result && !continuing) reset_output(buffer);
@@ -828,7 +1122,7 @@ static void buffer_call(enum Operation operation, uint32_t arguments)
         if (value || kernel_arg(3u) || kernel_arg(4u)) recomp_stop(2, "dsound:buffer-stop-ex-unbound");
         /* Zero time/flags have immediate Stop semantics. */
     case STOP:
-        pump(buffer, now, false); recomp_dsound_buffer_stop(&buffer->model, now);
+        pump_one(buffer, now); recomp_dsound_buffer_stop(&buffer->model, now);
         reset_output(buffer); break;
     case STATUS:
         if (!span(value, 4u)) { result = RECOMP_DSOUND_POINTER_ERROR; break; }
@@ -846,14 +1140,14 @@ static void buffer_call(enum Operation operation, uint32_t arguments)
     }
     case SEEK:
         if (value >= buffer->size || value % buffer->align) { result = RECOMP_DSOUND_INVALID_PARAM; break; }
-        pump(buffer, now, false);
+        pump_one(buffer, now);
         result = recomp_dsound_buffer_set_position(&buffer->model, decoded_bytes(buffer, value), now);
         if (!result) reset_output(buffer); break;
     case LOOP: {
         uint32_t length = kernel_arg(3u);
         if (value >= buffer->size || !length || length > buffer->size - value ||
             value % buffer->align || length % buffer->align) { result = RECOMP_DSOUND_INVALID_PARAM; break; }
-        pump(buffer, now, false);
+        pump_one(buffer, now);
         buffer->model.loop_start_bytes = decoded_bytes(buffer, value);
         buffer->model.loop_end_bytes = decoded_bytes(buffer, value + length);
         reset_output(buffer); break;
@@ -861,7 +1155,7 @@ static void buffer_call(enum Operation operation, uint32_t arguments)
     case FREQUENCY:
         if (!value) value = buffer->rate;
         if (value < 1000u || value > 200000u) { result = RECOMP_DSOUND_INVALID_PARAM; break; }
-        pump(buffer, now, false); buffer->frequency = value;
+        pump_one(buffer, now); buffer->frequency = value;
         buffer->filled_until_ms = buffer->locked_until_ms = 0u; /* timed at the old rate */
         if (buffer->size) result = recomp_dsound_buffer_set_frequency(&buffer->model, pitch_hz(buffer), now); break;
     case VOLUME: case HEADROOM: {
@@ -897,7 +1191,6 @@ static void private_release(void)
     kernel_return(1u, release_buffer(buffer_at(kernel_arg(1u) + PUBLIC_OFFSET)));
     recomp_dsound_output_unlock();
 }
-static void unbound_stream(void) { recomp_stop(2, "dsound:stream-unbound"); }
 
 RecompFunction recomp_dsound_buffer_lookup_manual(uint32_t address)
 {
@@ -914,9 +1207,6 @@ RecompFunction recomp_dsound_buffer_lookup_manual(uint32_t address)
     case 0x365159u: return max_distance; case 0x36517du: return min_distance;
     case 0x3651a1u: return position_3d; case 0x3651d6u: return velocity_3d;
     case 0x36520bu: return distance_factor; case 0x36522fu: return rolloff;
-    case 0x363f70u: case 0x363fb7u: case 0x364005u: case 0x364104u:
-    case 0x364155u: case 0x36406cu: case 0x3640b9u: case 0x36490au:
-    case 0x36490fu: case 0x364914u: case 0x365253u: case 0x366257u: return unbound_stream;
     default: return NULL;
     }
 }

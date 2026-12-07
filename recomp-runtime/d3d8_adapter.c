@@ -41,6 +41,9 @@ void (*recomp_d3d_present_hook)(uint32_t swap_counter);
 void (*recomp_d3d_overlay_hooks[RECOMP_D3D_OVERLAY_HOOKS])(const RecompD3dPresenterTarget *target);
 static bool present_suppressed;
 static bool content_widescreen; /* the game's D3DPRESENTFLAG_WIDESCREEN at CreateDevice */
+/* Its shape, also read at CreateDevice: reading it per draw parsed the
+   environment thousands of times a frame on busy stages. */
+static float content_aspect = 4.0f / 3.0f;
 static bool gpu_work_suppressed;
 
 void recomp_d3d8_set_present_suppressed(bool suppressed)
@@ -51,6 +54,13 @@ void recomp_d3d8_set_present_suppressed(bool suppressed)
 void recomp_d3d8_set_gpu_work_suppressed(bool suppressed)
 {
     gpu_work_suppressed = suppressed;
+}
+
+static bool save_waits_for_visibility = true;
+
+void recomp_d3d8_set_save_waits_for_visibility(bool waits)
+{
+    save_waits_for_visibility = waits;
 }
 void (*recomp_d3d_frame_boundary_hook)(uint32_t swap_counter);
 /* Counts host draws for the first-draw log only. It stays out of the saved
@@ -65,7 +75,10 @@ static bool back_buffer_displayed, back_buffer_saved;
    programs the mode and frees the persisted front-buffer copy (0x34a600). */
 static bool display_mode_pending;
 /* Device teardown (0x34ca1f) frees 64 report pages of 256 visibility slots. */
-enum { VISIBILITY_TESTS = 64u * 256u, D3DERR_TESTINCOMPLETE = 0x88760828u };
+enum {
+    VISIBILITY_TESTS = 64u * 256u, D3DERR_TESTINCOMPLETE = 0x88760828u,
+    VISIBILITY_BYTES = 2u * sizeof(uint32_t) + 2u, /* scale, value, pending, valid */
+};
 static bool visibility_open;
 /* Guest return address of the last Present. The frame loop and the display
    mode change both present, and a rewind cannot move the native return path. */
@@ -78,6 +91,11 @@ static uint32_t visibility_scale[VISIBILITY_TESTS];
 static uint32_t visibility_value[VISIBILITY_TESTS];
 static uint8_t visibility_pending_result[VISIBILITY_TESTS];
 static uint8_t visibility_valid[VISIBILITY_TESTS];
+/* Every entry at or past visibility_high_water is zero, so saves and scans stop
+   there. The count is of entries with a result still pending. */
+static uint32_t visibility_high_water, visibility_pending_count;
+static bool last_submitted_gamma_valid;
+static uint8_t last_submitted_gamma[3][256];
 /* InsertCallback callbacks wait for the second following Swap. The guest
    skips a test while its callback is pending, so the GPU may run a frame
    behind instead of every poll waiting for it (issue #118), and guest state
@@ -93,6 +111,7 @@ static uint32_t argument(uint32_t entry, uint32_t index)
 }
 
 static void flush(bool wait);
+static void load(void *destination, uint32_t address, size_t size);
 
 typedef struct D3d8State {
     RecompD3dDeviceState device;
@@ -102,12 +121,13 @@ typedef struct D3d8State {
     bool back_buffer_saved;
     bool display_mode_pending;
     bool visibility_open;
-    uint32_t visibility_scale[VISIBILITY_TESTS];
-    uint32_t visibility_value[VISIBILITY_TESTS];
-    uint8_t visibility_pending_result[VISIBILITY_TESTS];
-    uint8_t visibility_valid[VISIBILITY_TESTS];
+    bool has_gamma;
+    uint8_t gamma[3][256];
     PendingCallback pending_callbacks[PENDING_CALLBACKS];
     uint32_t pending_callback_count;
+    uint32_t visibility_high_water, visibility_pending_count;
+    /* The four visibility arrays, packed end to end up to the high-water mark. */
+    uint8_t visibility[VISIBILITY_TESTS * VISIBILITY_BYTES];
 } D3d8State;
 
 size_t recomp_d3d8_state_size(void)
@@ -120,11 +140,20 @@ uint32_t recomp_d3d8_swap_caller(void)
     return swap_caller;
 }
 
+static void visibility_resolve(uint32_t index, uint32_t pixels)
+{
+    if (index >= visibility_high_water) visibility_high_water = index + 1u;
+    visibility_value[index] = pixels * visibility_scale[index];
+    visibility_valid[index] = 1u;
+    if (visibility_pending_result[index] != 0u) --visibility_pending_count;
+    visibility_pending_result[index] = 0u;
+}
+
 static bool visibility_capture_pending(void)
 {
     bool pending = false;
-    if (presenter == NULL) return false;
-    for (uint32_t index = 0u; index < VISIBILITY_TESTS; ++index) {
+    if (presenter == NULL || visibility_pending_count == 0u) return false;
+    for (uint32_t index = 0u; index < visibility_high_water; ++index) {
         if (visibility_pending_result[index] == 0u) continue;
         bool complete = false;
         uint32_t pixels = 0u;
@@ -135,9 +164,7 @@ static bool visibility_capture_pending(void)
             pending = true;
             continue;
         }
-        visibility_value[index] = pixels * visibility_scale[index];
-        visibility_valid[index] = 1u;
-        visibility_pending_result[index] = 0u;
+        visibility_resolve(index, pixels);
     }
     return pending;
 }
@@ -145,12 +172,16 @@ static bool visibility_capture_pending(void)
 void recomp_d3d8_state_save(void *state)
 {
     /* A repeated run-ahead frame drops its query, so a pending result belongs to
-       the shown frame; polling resolves it later, without stalling on the GPU. */
-    if (!gpu_work_suppressed && visibility_capture_pending()) {
+       the shown frame; polling resolves it later, without stalling on the GPU.
+       A netplay session's saves leave it to the polls as well: the wait held a
+       save 2 to 3 ms for the frame's GPU work. */
+    if (!gpu_work_suppressed && visibility_capture_pending() && save_waits_for_visibility) {
         flush(true);
         (void)visibility_capture_pending();
     }
     D3d8State *out = state;
+    /* Zero padding bytes in the fixed header so SyncTest compares stay clean on unzeroed buffers. */
+    memset(out, 0, offsetof(D3d8State, visibility));
     out->device = device_state;
     out->frame = frame_state;
     recomp_d3d8_render_state_save(&out->render);
@@ -158,13 +189,28 @@ void recomp_d3d8_state_save(void *state)
     out->back_buffer_saved = back_buffer_saved;
     out->display_mode_pending = display_mode_pending;
     out->visibility_open = visibility_open;
-    memcpy(out->visibility_scale, visibility_scale, sizeof out->visibility_scale);
-    memcpy(out->visibility_value, visibility_value, sizeof out->visibility_value);
-    memcpy(out->visibility_pending_result, visibility_pending_result,
-        sizeof out->visibility_pending_result);
-    memcpy(out->visibility_valid, visibility_valid, sizeof out->visibility_valid);
+    /* Snapshot the active guest gamma ramp while guest RAM matches this frame:
+       rollback calls restore before rewinding guest RAM. */
+    if (device_state.created && *recomp_memory_u32(DEVICE_GLOBAL) == DEVICE)
+        out->has_gamma = recomp_d3d8_state_read_gamma(out->gamma);
     memcpy(out->pending_callbacks, pending_callbacks, sizeof out->pending_callbacks);
     out->pending_callback_count = pending_callback_count;
+    out->visibility_high_water = visibility_high_water;
+    out->visibility_pending_count = visibility_pending_count;
+    const size_t words = visibility_high_water * sizeof(uint32_t);
+    uint8_t *at = out->visibility;
+    memcpy(at, visibility_scale, words), at += words;
+    memcpy(at, visibility_value, words), at += words;
+    memcpy(at, visibility_pending_result, visibility_high_water), at += visibility_high_water;
+    memcpy(at, visibility_valid, visibility_high_water);
+}
+
+bool recomp_d3d8_state_equal(const void *left, const void *right, size_t size)
+{
+    const D3d8State *a = left, *b = right;
+    (void)size;
+    return memcmp(a, b, offsetof(D3d8State, visibility)) == 0 &&
+        memcmp(a->visibility, b->visibility, a->visibility_high_water * VISIBILITY_BYTES) == 0;
 }
 
 void recomp_d3d8_state_restore(const void *state)
@@ -177,13 +223,43 @@ void recomp_d3d8_state_restore(const void *state)
     back_buffer_saved = in->back_buffer_saved;
     display_mode_pending = in->display_mode_pending;
     visibility_open = in->visibility_open;
-    memcpy(visibility_scale, in->visibility_scale, sizeof visibility_scale);
-    memcpy(visibility_value, in->visibility_value, sizeof visibility_value);
-    memcpy(visibility_pending_result, in->visibility_pending_result,
-        sizeof visibility_pending_result);
-    memcpy(visibility_valid, in->visibility_valid, sizeof visibility_valid);
     memcpy(pending_callbacks, in->pending_callbacks, sizeof pending_callbacks);
     pending_callback_count = in->pending_callback_count;
+    /* Entries the live run touched past the saved mark go back to zero. */
+    const uint32_t saved = in->visibility_high_water <= VISIBILITY_TESTS
+        ? in->visibility_high_water : VISIBILITY_TESTS;
+    if (saved < visibility_high_water) {
+        const uint32_t extra = visibility_high_water - saved;
+        memset(visibility_scale + saved, 0, extra * sizeof(uint32_t));
+        memset(visibility_value + saved, 0, extra * sizeof(uint32_t));
+        memset(visibility_pending_result + saved, 0, extra);
+        memset(visibility_valid + saved, 0, extra);
+    }
+    visibility_high_water = saved;
+    visibility_pending_count = in->visibility_pending_count;
+    const size_t words = saved * sizeof(uint32_t);
+    const uint8_t *at = in->visibility;
+    memcpy(visibility_scale, at, words), at += words;
+    memcpy(visibility_value, at, words), at += words;
+    memcpy(visibility_pending_result, at, saved), at += saved;
+    memcpy(visibility_valid, at, saved);
+    if (presenter != NULL &&
+        ((!in->has_gamma && last_submitted_gamma_valid) ||
+         (in->has_gamma &&
+          (!last_submitted_gamma_valid ||
+           memcmp(last_submitted_gamma, in->gamma, sizeof in->gamma) != 0)))) {
+        RecompD3dPresenterCommand command = {.type = RECOMP_D3D_PRESENTER_COMMAND_GAMMA};
+        if (in->has_gamma) {
+            memcpy(command.data.gamma, in->gamma, sizeof command.data.gamma);
+        } else {
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                command.data.gamma[0][i] = (uint8_t)i;
+                command.data.gamma[1][i] = (uint8_t)i;
+                command.data.gamma[2][i] = (uint8_t)i;
+            }
+        }
+        recomp_d3d8_submit(&command);
+    }
 }
 
 static void load(void *destination, uint32_t address, size_t size)
@@ -241,11 +317,21 @@ void recomp_d3d8_submit(const RecompD3dPresenterCommand *command)
     if (error != RECOMP_D3D_PRESENTER_OK) {
         recomp_stop(2, "d3d8:presenter:%u", (unsigned)error);
     }
+    if (command->type == RECOMP_D3D_PRESENTER_COMMAND_GAMMA) {
+        memcpy(last_submitted_gamma, command->data.gamma, sizeof last_submitted_gamma);
+        last_submitted_gamma_valid = true;
+    }
     if (command->type == RECOMP_D3D_PRESENTER_COMMAND_DRAW && ++submitted_draws <= 4u) {
         fprintf(stderr, "recomp d3d8: Draw count=%u fvf=%08x vertices=%u texture=%u format=%02x\n",
             submitted_draws, command->data.draw.fvf, command->data.draw.vertex_count,
             command->data.draw.has_texture, command->data.draw.texture.format_byte);
     }
+}
+
+bool recomp_d3d8_draw_skippable(bool offscreen)
+{
+    /* submit drops the draw; only the back-buffer flags it clears reach the saved state. */
+    return gpu_work_suppressed && (offscreen || (!back_buffer_displayed && !back_buffer_saved));
 }
 
 bool recomp_d3d8_draw_has_coverage(const RecompD3dPresenterDrawCommand *draw)
@@ -261,7 +347,7 @@ bool recomp_d3d8_draw_has_coverage(const RecompD3dPresenterDrawCommand *draw)
 
 float recomp_d3d8_content_aspect(void)
 {
-    return content_widescreen ? recomp_kernel_widescreen_aspect() : 4.0f / 3.0f;
+    return content_aspect;
 }
 
 static void fit_scissor(RecompD3dPresenterDrawCommand *draw, const float center[2], const float scale[2])
@@ -278,21 +364,13 @@ void recomp_d3d8_fit_2d_layer(RecompD3dPresenterDrawCommand *draw)
     const float aspect = recomp_d3d8_content_aspect();
     if (!content_widescreen || aspect == 16.0f / 9.0f || draw->target.offscreen) return;
     const float width = (float)draw->target.color.width;
-    float left = INFINITY, right = -INFINITY;
-    /* An indexed draw may share its buffer, so only the vertices it uses count. */
-    const uint16_t *indices = draw->index_count != 0u ? draw->index_bytes : NULL;
-    const uint32_t count = indices != NULL ? draw->index_count : draw->vertex_count;
-    for (uint32_t i = 0u; i < count; ++i) {
-        const uint32_t vertex = indices != NULL ? indices[i] : i;
-        if (vertex >= draw->vertex_count) continue;
-        float x;
-        memcpy(&x, (const uint8_t *)draw->vertex_bytes + (size_t)vertex * draw->vertex_stride, sizeof x);
-        if (!isfinite(x)) continue;
-        left = fminf(left, x);
-        right = fmaxf(right, x);
-    }
+    float bounds[4];
+    if (!recomp_widescreen_2d_layer(draw->vertex_bytes, draw->vertex_stride, draw->vertex_count,
+            draw->index_count != 0u ? draw->index_bytes : NULL, draw->index_count, width,
+            (float)draw->target.color.height, draw->has_texture && draw->texture.render_target, bounds))
+        return;
     float scale[2];
-    recomp_widescreen_2d_scale(aspect, width, left, right, scale);
+    recomp_widescreen_2d_scale(aspect, width, bounds[0], bounds[2], scale);
     if (scale[0] == 1.0f && scale[1] == 1.0f) return;
     memcpy(draw->layer_scale, scale, sizeof scale);
     /* The presenter scales about the viewport's center; zero width is the whole target. */
@@ -308,7 +386,7 @@ void recomp_d3d8_fit_2d_layer(RecompD3dPresenterDrawCommand *draw)
    It keeps its size, as its projection already has the screen's shape, and
    the scissor fits like the panel's. Program draws carry the viewport in c58
    (scale) and c59 (offset). */
-void recomp_d3d8_fit_3d_viewport(RecompD3dPresenterDrawCommand *draw)
+void recomp_d3d8_fit_3d_viewport(RecompD3dPresenterDrawCommand *draw, RecompD3dVertexProgram *program)
 {
     const float aspect = recomp_d3d8_content_aspect();
     if (!content_widescreen || aspect == 16.0f / 9.0f || draw->target.offscreen || draw->viewport[2] <= 0.0f)
@@ -322,8 +400,8 @@ void recomp_d3d8_fit_3d_viewport(RecompD3dPresenterDrawCommand *draw)
         const float extent = draw->viewport[axis + 2u];
         const float shift = (draw->viewport[axis] + extent * 0.5f - center[axis]) * (scale[axis] - 1.0f);
         draw->viewport[axis] += shift;
-        if (draw->program_count != 0u && extent > 0.0f)
-            draw->program_constants[59][axis] += shift * 2.0f * fabsf(draw->program_constants[58][axis]) / extent;
+        if (draw->program_count != 0u && program != NULL && extent > 0.0f)
+            program->constants[59][axis] += shift * 2.0f * fabsf(program->constants[58][axis]) / extent;
     }
     fit_scissor(draw, center, scale);
 }
@@ -332,6 +410,7 @@ void recomp_d3d8_release_memory(uint32_t base, uint32_t size)
 {
     if (presenter == NULL) return;
     const RecompD3dPresenterError error = recomp_d3d_presenter_release_memory(presenter, base, size);
+    if (error == RECOMP_D3D_PRESENTER_CLOSED) recomp_stop(0, "host-window-closed");
     if (error != RECOMP_D3D_PRESENTER_OK) recomp_stop(2, "d3d8:release-memory:%u", (unsigned)error);
 }
 
@@ -339,6 +418,7 @@ void recomp_d3d8_invalidate_textures(uint32_t base, uint32_t size)
 {
     if (presenter == NULL) return;
     const RecompD3dPresenterError error = recomp_d3d_presenter_invalidate_textures(presenter, base, size);
+    if (error == RECOMP_D3D_PRESENTER_CLOSED) recomp_stop(0, "host-window-closed");
     if (error != RECOMP_D3D_PRESENTER_OK) recomp_stop(2, "d3d8:invalidate-textures:%u", (unsigned)error);
 }
 
@@ -361,6 +441,10 @@ void recomp_d3d8_shutdown(void)
     memset(visibility_value, 0, sizeof visibility_value);
     memset(visibility_pending_result, 0, sizeof visibility_pending_result);
     memset(visibility_valid, 0, sizeof visibility_valid);
+    visibility_high_water = visibility_pending_count = 0u;
+    content_widescreen = false;
+    content_aspect = 0.0f;
+    last_submitted_gamma_valid = false;
     memset(pending_callbacks, 0, sizeof pending_callbacks);
     pending_callback_count = 0u;
 }
@@ -401,9 +485,14 @@ static void target_surface(uint32_t surface, bool depth, RecompD3dTextureDesc *d
 static void resolve_target(uint32_t color, uint32_t depth, RecompD3dPresenterTarget *target)
 {
     *target = (RecompD3dPresenterTarget){0};
-    target_surface(color, false, &target->color);
     RecompD3dTextureDesc main_color, front_color;
-    target_surface(color_header(0u), false, &main_color);
+    if (color == color_header(0u)) {
+        target_surface(color_header(0u), false, &main_color);
+        target->color = main_color;
+    } else {
+        target_surface(color, false, &target->color);
+        target_surface(color_header(0u), false, &main_color);
+    }
     target_surface(color_header(1u), false, &front_color);
     if (target->color.data == front_color.data) recomp_stop(2, "d3d8:target-front-buffer-unbound");
     target->offscreen = target->color.data != main_color.data;
@@ -414,11 +503,16 @@ static void resolve_target(uint32_t color, uint32_t depth, RecompD3dPresenterTar
     }
     target->no_depth = depth == 0u;
     if (depth != 0u) {
-        target_surface(depth, true, &target->depth);
+        RecompD3dTextureDesc main_depth;
+        if (depth == DEVICE + DEPTH_HEADER) {
+            target_surface(DEVICE + DEPTH_HEADER, true, &main_depth);
+            target->depth = main_depth;
+        } else {
+            target_surface(depth, true, &target->depth);
+            target_surface(DEVICE + DEPTH_HEADER, true, &main_depth);
+        }
         if (target->depth.width != target->color.width || target->depth.height != target->color.height)
             recomp_stop(2, "d3d8:target-depth-size-unbound");
-        RecompD3dTextureDesc main_depth;
-        target_surface(DEVICE + DEPTH_HEADER, true, &main_depth);
         target->custom_depth = target->depth.data != main_depth.data;
         /* SetRenderTarget (0x3447d0) addresses depth only through its own header, so an
            offscreen color may test against the main depth, as the bloom source pass
@@ -520,9 +614,56 @@ static void write_initial_device(const RecompD3dPresentationParameters *presenta
 
 static void validate_storage(const RecompD3dSurfaceHeader *surface)
 {
-    const uint32_t pitch = ((surface->size >> 24u) + 1u) * 64u;
-    const uint32_t height = ((surface->size >> 12u) & 0xfffu) + 1u;
+    uint32_t height, pitch;
+    recomp_d3d_surface_decode_size(surface->size, NULL, &height, &pitch);
     (void)recomp_memory(surface->data, (size_t)pitch * height);
+}
+
+/* The six vertex programs the game creates, as constant token blocks in the
+   verified executable: a header word (count << 16 | 0x2078), then count NV2A
+   instructions. The FVFs are the ones attach_program derives from each
+   declaration; the 26, 28 and 14 instruction programs draw with the scaled
+   receiver depth bias on a scaled target. */
+static const struct {
+    uint32_t address, count, fvf;
+    bool depth_bias;
+} boot_programs[] = {
+    {0x73df80u, 17u, 0x112u, false},
+    {0x7add80u, 26u, 0x142u, true},
+    {0x7ae238u, 8u, 0x142u, false},
+    {0x7af0f0u, 30u, 0x112u, false},
+    {0x7af4e0u, 14u, 0x012u, true},
+    {0x7afb48u, 28u, 0x442u, true},
+};
+_Static_assert(sizeof boot_programs / sizeof boot_programs[0] <= RECOMP_D3D_BOOT_PROGRAMS,
+    "the boot program table outgrows the presenter's config");
+
+static RecompD3dBootProgram boot_program_copies[RECOMP_D3D_BOOT_PROGRAMS];
+
+/* Reads those blocks for the presenter's boot precompile. A block whose header
+   or instruction end bits do not match is skipped: its shader compiles on
+   first use, as before. The copy keeps guest memory out of that thread. */
+void recomp_d3d8_load_boot_programs(RecompD3dPresenterConfig *config)
+{
+    config->programs = boot_program_copies;
+    config->program_count = 0u;
+    for (size_t i = 0u; i < sizeof boot_programs / sizeof boot_programs[0]; ++i) {
+        const uint32_t count = boot_programs[i].count;
+        const uint32_t header = *recomp_memory_u32(boot_programs[i].address);
+        const uint32_t *tokens = (const uint32_t *)(const void *)recomp_memory(
+            boot_programs[i].address + 4u, count * 16u);
+        bool valid = (header & 0xffffu) == 0x2078u && (header >> 16u) == count;
+        /* recomp_d3d_vertex_program_source rejects any other end bits. */
+        for (uint32_t instruction = 0u; valid && instruction < count; ++instruction)
+            valid = (tokens[instruction * 4u + 3u] & 3u) ==
+                (instruction + 1u == count ? 1u : 0u);
+        if (!valid) continue;
+        RecompD3dBootProgram *program = &boot_program_copies[config->program_count++];
+        program->fvf = boot_programs[i].fvf;
+        program->count = count;
+        program->depth_bias = boot_programs[i].depth_bias;
+        memcpy(program->tokens, tokens, count * 16u);
+    }
 }
 
 static void create_device(void)
@@ -557,7 +698,10 @@ static void create_device(void)
     for (uint32_t i = 0; i < 2u; ++i) validate_storage(&colors[i]);
     validate_storage(&depth);
     if (presenter == NULL) { // a reboot keeps the window
-        const RecompD3dPresenterError host_error = recomp_d3d_presenter_create(&candidate.presenter_config, &presenter);
+        // Only this copy names the programs: device_state is rewound every frame.
+        RecompD3dPresenterConfig config = candidate.presenter_config;
+        recomp_d3d8_load_boot_programs(&config);
+        const RecompD3dPresenterError host_error = recomp_d3d_presenter_create(&config, &presenter);
         if (host_error != RECOMP_D3D_PRESENTER_OK) {
             result = host_error == RECOMP_D3D_PRESENTER_OUT_OF_MEMORY ? RECOMP_D3D_OUT_OF_MEMORY : RECOMP_D3D_FAIL;
             goto returned;
@@ -565,6 +709,7 @@ static void create_device(void)
     }
     device_state = candidate;
     content_widescreen = (request.presentation.flags & 0x10u) != 0u;
+    content_aspect = content_widescreen ? recomp_kernel_widescreen_aspect() : 4.0f / 3.0f;
     write_initial_device(&request.presentation);
     if (recomp_d3d_frame_initialize(&frame_state, candidate.width, candidate.height) != RECOMP_D3D_FRAME_OK) {
         recomp_stop(2, "d3d8:frame-initialize");
@@ -743,7 +888,6 @@ static void clear(void)
         result.command.data.clear.clear_stencil = false;
     }
     recomp_d3d8_submit(&result.command);
-    fprintf(stderr, "recomp d3d8: Clear flags=%08" PRIx32 "\n", argument(entry, 2u));
     recomp_runtime.registers.esp = entry + 28u;
 }
 
@@ -814,7 +958,9 @@ static void swap(void)
     recomp_xapi_frame_clock_advance();
     if (recomp_d3d_frame_boundary_hook != NULL)
         recomp_d3d_frame_boundary_hook(result.command.data.present.swap_counter);
-    fprintf(stderr, "recomp d3d8: Swap frame=%u\n", result.command.data.present.swap_counter);
+    /* On the frame clock no present wait blocks the game, so the threads the
+       new frame's vblank woke run here, as the Xbox preempts the game for them. */
+    if (recomp_xapi_frame_clock_enabled()) recomp_kernel_poll();
 }
 
 void recomp_d3d8_present_card(const uint32_t *pixels, uint32_t width, uint32_t height,
@@ -944,7 +1090,9 @@ static void end_visibility_test(void)
     visibility_open = false;
     /* The host counts logical pixels; a supersampled back buffer has more samples. */
     visibility_scale[index] = target.offscreen ? 1u : device_state.scale[0] * device_state.scale[1];
+    if (visibility_pending_result[index] == 0u) ++visibility_pending_count;
     visibility_pending_result[index] = 1u;
+    if (index >= visibility_high_water) visibility_high_water = index + 1u;
     recomp_runtime.registers.eax = RECOMP_D3D_OK;
     recomp_runtime.registers.esp = entry + 8u;
 }
@@ -978,9 +1126,7 @@ static void get_visibility_test_result(void)
     if (error == RECOMP_D3D_PRESENTER_CLOSED) recomp_stop(0, "host-window-closed");
     if (error != RECOMP_D3D_PRESENTER_OK) recomp_stop(2, "d3d8:visibility-result:%u", (unsigned)error);
     if (complete) {
-        visibility_value[index] = pixels * visibility_scale[index];
-        visibility_valid[index] = 1u;
-        visibility_pending_result[index] = 0u;
+        visibility_resolve(index, pixels);
         *recomp_memory_u32(result) = visibility_value[index];
         recomp_runtime.registers.eax = RECOMP_D3D_OK;
     } else {
@@ -1005,7 +1151,7 @@ static void persist_display(void)
            Read them back if the game ever displays this surface itself. */
         const RecompD3dSurfaceHeader header = {
             0x81050001u, (surface + 0x40u) & 0x0fffffffu, 0u, device_state.color[1].format,
-            ((pitch / 64u - 1u) << 24u) | ((device_state.height - 1u) << 12u) | (device_state.width - 1u), 0u,
+            recomp_d3d_surface_encode_size(device_state.width, device_state.height, pitch), 0u,
         };
         store(surface, &header, sizeof header);
         recomp_kernel_av_set_saved_data_address(surface);
@@ -1095,7 +1241,9 @@ static void reset_device(void)
     *recomp_memory_u32(0x35545cu) = request.presentation.full_screen_presentation_interval;
     write_frame_buffer_mode(&request.presentation);
     /* Reset rebinds the default depth buffer, whose pitch follows the mode. */
-    *recomp_memory_u32(DEVICE + 0x94cu) = ((candidate.depth.size >> 24u) + 1u) * 64u;
+    uint32_t depth_pitch;
+    recomp_d3d_surface_decode_size(candidate.depth.size, NULL, NULL, &depth_pitch);
+    *recomp_memory_u32(DEVICE + 0x94cu) = depth_pitch;
     /* InitializeFrameBuffers also selects D3DRS_MULTISAMPLEMODE (0 without the
        0x1000 multisample bit) and the linear swap filter (2). */
     *recomp_memory_u32(0x3554c8u) = 0u;

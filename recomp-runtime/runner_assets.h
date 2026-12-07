@@ -25,13 +25,27 @@ uint32_t recomp_runner_alloc(uint32_t size, uint32_t alignment);
    12-byte rectangle {left, top, right, bottom, u16 index, u16 group} and
    0xaa9b0 its texture entry {texture, palette}. The game has 0x1a5 groups,
    which it loads and unloads by number, so the runner's are a group past them. */
-enum { RECOMP_RUNNER_SPRITE_GROUP = 0x1f0, RECOMP_RUNNER_SPRITE_SLOTS = 8 };
+enum { RECOMP_RUNNER_SPRITE_GROUP = 0x1f0, RECOMP_RUNNER_SPRITE_SLOTS = 19 };
 enum {
-    RECOMP_RUNNER_SPRITE_PC_WHITE = 0,  /* PC Settings' label and its glow */
-    RECOMP_RUNNER_SPRITE_PC_GLOW = 1,
+    RECOMP_RUNNER_SPRITE_PC_LABEL = 0,  /* the main menu's PC Settings label and pictures, with PC_WIDE */
+    RECOMP_RUNNER_SPRITE_PC_PICTURE = 1,
     RECOMP_RUNNER_SPRITE_QUIT_LABEL = 2, /* the main menu's Quit Game label and pictures */
     RECOMP_RUNNER_SPRITE_QUIT_PICTURE = 3,
     RECOMP_RUNNER_SPRITE_QUIT_WIDE = 4,
+    RECOMP_RUNNER_SPRITE_JUKEBOX_LABEL = 5, /* the main menu's Jukebox label and pictures */
+    RECOMP_RUNNER_SPRITE_JUKEBOX_PICTURE = 6,
+    RECOMP_RUNNER_SPRITE_JUKEBOX_WIDE = 7,
+    RECOMP_RUNNER_SPRITE_DAMAGE_LABEL = 8, /* DAMAGE under the fight's combo counter */
+    RECOMP_RUNNER_SPRITE_PC_WIDE = 9,
+    RECOMP_RUNNER_SPRITE_BATTLE_LABEL = 10, /* the main menu's Battle category label and pictures */
+    RECOMP_RUNNER_SPRITE_BATTLE_PICTURE = 11,
+    RECOMP_RUNNER_SPRITE_BATTLE_WIDE = 12,
+    RECOMP_RUNNER_SPRITE_BONUS_LABEL = 13, /* the main menu's Bonus category label and pictures */
+    RECOMP_RUNNER_SPRITE_BONUS_PICTURE = 14,
+    RECOMP_RUNNER_SPRITE_BONUS_WIDE = 15,
+    RECOMP_RUNNER_SPRITE_SETTINGS_PICTURE = 16, /* the main menu's Settings category pictures (reuses native SETTINGS label) */
+    RECOMP_RUNNER_SPRITE_SETTINGS_WIDE = 17,
+    RECOMP_RUNNER_SPRITE_FRAME_METER = 18, /* Sparring's frame meter bars */
 };
 static inline uint32_t recomp_runner_sprite_id(unsigned slot)
 {
@@ -46,6 +60,8 @@ void recomp_runner_sprite_size(unsigned slot, int width, int height);
 void recomp_runner_sprite_palette(unsigned slot, uint32_t palette);
 /* Writes row-major palette indices over a sprite's texels and tells the presenter. */
 void recomp_runner_sprite_pixels(unsigned slot, const uint8_t *pixels);
+/* The guest address of a sprite's texels, or 0 for an unset slot. */
+uint32_t recomp_runner_sprite_texels(unsigned slot);
 
 /* One of the game's own P8 sprites, which the runner cuts letters from. */
 typedef struct RecompGameSprite {
@@ -69,10 +85,17 @@ static inline uint32_t recomp_game_sprite_colour(const RecompGameSprite *sprite,
 typedef uint_least16_t recomp_utf16;
 
 /* Message numbers for 0x6a3e0, past every number the game uses. */
-enum { RECOMP_RUNNER_TEXT_PC = 0x7000, RECOMP_RUNNER_TEXT_QUIT = 0x7100 };
+enum { RECOMP_RUNNER_TEXT_PC = 0x7000, RECOMP_RUNNER_TEXT_BUTTON_CONFIG = 0x7180, RECOMP_RUNNER_TEXT_QUIT = 0x7200,
+    RECOMP_RUNNER_TEXT_JUKEBOX = 0x7201, RECOMP_RUNNER_TEXT_JUKEBOX_HELP = 0x7202,
+    RECOMP_RUNNER_TEXT_PC_MENU = 0x7203, RECOMP_RUNNER_TEXT_VERSUS = 0x7204,
+    RECOMP_RUNNER_TEXT_FIGHT_PHOTO = 0x7205,
+    RECOMP_RUNNER_TEXT_FIGHT_QUICK = 0x7206, RECOMP_RUNNER_TEXT_FIGHT_PHOTO_HELP = 0x7207,
+    RECOMP_RUNNER_TEXT_FIGHT_QUICK_HELP = 0x7208 };
 /* A message's text per game language (Japanese, English, French, German,
    Italian, Spanish), copied into guest memory. */
 void recomp_runner_text_set(uint32_t number, const recomp_utf16 *const text[6]);
+/* A message whose text, in every language, is a guest UTF-16 buffer its owner rewrites. */
+void recomp_runner_text_set_address(uint32_t number, uint32_t address);
 bool recomp_runner_text_lookup(uint32_t number, unsigned language, uint32_t *text);
 /* While to is not 0, the game's message from reads as message to. */
 void recomp_runner_text_redirect(uint32_t from, uint32_t to);

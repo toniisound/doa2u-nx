@@ -1,0 +1,184 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Synthetic test for game_state.c's Live screen read: the Live page on top of
+   the page stack, the page names, and the fields the Live log prints. */
+
+#include "game_state.h"
+
+#include "runtime.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+
+#define CHECK(condition) \
+    do { \
+        if (!(condition)) { \
+            fprintf(stderr, "game_state_test: %s:%d: %s\n", __FILE__, __LINE__, #condition); \
+            ++failures; \
+        } \
+    } while (0)
+
+RecompRuntime recomp_runtime;
+uint8_t *recomp_fast_ram;
+
+uint8_t *recomp_memory(uint32_t address, size_t width)
+{
+    if (address >= RECOMP_XBOX_RAM_SIZE || width > RECOMP_XBOX_RAM_SIZE - address) {
+        fprintf(stderr, "game_state_test: guest address %08x+%zu is outside guest RAM\n", address, width);
+        abort();
+    }
+    return recomp_fast_ram + address;
+}
+
+uint32_t *recomp_memory_u32_checked(uint32_t address)
+{
+    return (uint32_t *)(void *)recomp_memory(address, sizeof(uint32_t));
+}
+
+static void put32(uint32_t address, uint32_t value) { memcpy(recomp_memory(address, 4u), &value, 4u); }
+
+static void test_screen(void)
+{
+    RecompGameLiveScreen screen;
+    *recomp_memory(0x00878392u, 1u) = 8u; /* g_game_mode */
+    *recomp_memory(0x00df5dd8u, 1u) = 12u;
+    put32(0x00df5e08u, 0x00442190u);
+    put32(0x00f099ecu, 2u);
+    put32(0x00f09a44u, 4u);
+    *recomp_memory(0x00f0a548u, 1u) = 0x01u;
+    /* Outside the Live menus the zeroed stacks name page 0, but nothing is shown. */
+    recomp_game_live_screen(&screen);
+    CHECK(screen.live_page == -1);
+    CHECK(screen.live_overlay == -1);
+    /* The main stack two pages deep, the main menu then the session lobby on
+       top, and the friend list over it. */
+    put32(0x00f25208u, 2u);
+    put32(0x00f2520cu, 21u);
+    *recomp_memory(0x00f2529eu, 1u) = 1u;
+    *recomp_memory(0x00f252a4u, 1u) = 1u;
+    put32(0x00f25bc0u, 7u);
+    *recomp_memory(0x00f25c5cu, 1u) = 1u;
+    recomp_game_live_screen(&screen);
+    CHECK(screen.game_mode == 8u);
+    CHECK(screen.scene == 12u);
+    CHECK(screen.scene_table == 0x00442190u);
+    CHECK(screen.live_page == 21);
+    CHECK(strcmp(recomp_game_live_page_name(screen.live_page), "session_lobby") == 0);
+    CHECK(screen.live_overlay == 7);
+    CHECK(screen.session_players == 2u);
+    CHECK(screen.match_role == 4u);
+    CHECK(screen.lockstep_flags == 0x01u);
+
+    /* No page: the stack index is -1. */
+    *recomp_memory(0x00f2529eu, 1u) = 0xffu;
+    recomp_game_live_screen(&screen);
+    CHECK(screen.live_page == -1);
+    CHECK(strcmp(recomp_game_live_page_name(screen.live_page), "none") == 0);
+
+    /* A page id past the table reads as none, not as a name past the end. */
+    *recomp_memory(0x00f2529eu, 1u) = 0u;
+    put32(0x00f25208u, 0x1cu);
+    recomp_game_live_screen(&screen);
+    CHECK(screen.live_page == -1);
+    CHECK(strcmp(recomp_game_live_page_name(26), "ranking_resume") == 0);
+    CHECK(strcmp(recomp_game_live_page_name(27), "none") == 0);
+}
+
+/* The pages that write the profile are the voice and volume settings, and only
+   while one is on top of the overlay stack. */
+static void test_overlay_saves(void)
+{
+    memset(recomp_fast_ram + 0x00f25bc0u, 0, 0xa0u);
+    CHECK(!recomp_game_live_overlay_saves()); /* no overlay: the shown flag is clear */
+    *recomp_memory(0x00f25c5cu, 1u) = 1u;     /* shown, index 0 */
+
+    put32(0x00f25bc0u, 16u);
+    CHECK(strcmp(recomp_game_live_page_name(16), "voice_settings") == 0);
+    CHECK(recomp_game_live_overlay_saves());
+    put32(0x00f25bc0u, 17u);
+    CHECK(strcmp(recomp_game_live_page_name(17), "volume_settings") == 0);
+    CHECK(recomp_game_live_overlay_saves());
+    put32(0x00f25bc0u, 7u); /* friend_list */
+    CHECK(!recomp_game_live_overlay_saves());
+    put32(0x00f25bc0u, 11u); /* recent_player_list */
+    CHECK(!recomp_game_live_overlay_saves());
+    put32(0x00f25bc0u, 15u); /* recent_player_feedback, next to the settings pages */
+    CHECK(!recomp_game_live_overlay_saves());
+    put32(0x00f25bc0u, 18u); /* ranking_select */
+    CHECK(!recomp_game_live_overlay_saves());
+
+    /* A settings page under another one is not on top. */
+    put32(0x00f25bc0u, 16u);
+    put32(0x00f25bc4u, 7u);
+    *recomp_memory(0x00f25c56u, 1u) = 1u;
+    CHECK(!recomp_game_live_overlay_saves());
+    *recomp_memory(0x00f25c56u, 1u) = 0u;
+    CHECK(recomp_game_live_overlay_saves());
+    /* The shown flag clear (the page popped): nothing is open. */
+    *recomp_memory(0x00f25c5cu, 1u) = 0u;
+    CHECK(!recomp_game_live_overlay_saves());
+
+    /* The main page stack never counts: only the overlay stack writes. */
+    put32(0x00f25208u, 16u);
+    *recomp_memory(0x00f2529eu, 1u) = 0u;
+    *recomp_memory(0x00f252a4u, 1u) = 1u;
+    CHECK(!recomp_game_live_overlay_saves());
+
+    CHECK(!recomp_game_live_page_saves(-1));
+    CHECK(!recomp_game_live_page_saves(15));
+    CHECK(recomp_game_live_page_saves(16));
+    CHECK(recomp_game_live_page_saves(17));
+    CHECK(!recomp_game_live_page_saves(18));
+    CHECK(!recomp_game_live_page_saves(99));
+}
+
+static void test_active_pad_and_session_members(void)
+{
+    *recomp_memory(0x00df57bcu, 1u) = 0u;
+    CHECK(recomp_game_active_pad() == 0u);
+    *recomp_memory(0x00df57bcu, 1u) = 2u;
+    CHECK(recomp_game_active_pad() == 2u);
+    *recomp_memory(0x00df57bcu, 1u) = 4u; /* out of range falls back to 0 */
+    CHECK(recomp_game_active_pad() == 0u);
+
+    put32(0x00f1c93cu, 0u);
+    CHECK(!recomp_game_live_is_host());
+    put32(0x00f1c93cu, 0x1234u);
+    CHECK(recomp_game_live_is_host());
+
+    /* Two session records at 0x00f0a5a0 (stride 0x30): slot 0 host, slot 1 client. */
+    put32(0x00f099ecu, 2u);
+    put32(0x00f192a8u, 0x00f0a5a0u);
+    put32(0x00f192acu, 0x00f0a5d0u);
+    const uint64_t host_xuid = 0x0009111122223333ull;
+    const uint64_t peer_xuid = 0x0009444455556666ull;
+    memcpy(recomp_memory(0x00f0a5a0u, 8u), &host_xuid, 8u);
+    put32(0x00f0a5a0u + 0x18u, 0x0100000au);
+    memcpy(recomp_memory(0x00f0a5d0u, 8u), &peer_xuid, 8u);
+    put32(0x00f0a5d0u + 0x18u, 0x0200000au);
+
+    uint64_t xuid = 0u;
+    bool is_host = false;
+    CHECK(recomp_game_live_player_info(0x0100000au, &xuid, &is_host) && xuid == host_xuid && is_host);
+    CHECK(recomp_game_live_player_info(0x0200000au, &xuid, &is_host) && xuid == peer_xuid && !is_host);
+    CHECK(!recomp_game_live_player_info(0x0300000au, &xuid, &is_host));
+    CHECK(!recomp_game_live_player_info(0u, &xuid, &is_host));
+}
+
+int main(void)
+{
+    recomp_fast_ram = calloc(1u, RECOMP_XBOX_RAM_SIZE);
+    if (recomp_fast_ram == NULL) return 1;
+    test_screen();
+    test_overlay_saves();
+    test_active_pad_and_session_members();
+    free(recomp_fast_ram);
+    if (failures != 0) {
+        fprintf(stderr, "game_state_test: %d failure(s)\n", failures);
+        return 1;
+    }
+    printf("game_state_test: all checks passed\n");
+    return 0;
+}

@@ -10,12 +10,14 @@ the camera; press again to give it back. The controls are the DOA3 port's,
 without its swimsuit controls: no control uses **Back**, which the game acts
 on itself.
 
-Online matches, replays and synctests turn it off: moving one game's camera or
-freezing its scene would desync the two games. It comes back in the room.
+A synctest, and a logon to DOA ONLINE, turn it off: moving one game's camera
+or freezing its scene would desync the two games. Leaving DOA ONLINE brings
+it back.
 
 While it flies, the pad and keyboard are the camera's, and the game reads a
-still controller, so it ignores what moves the camera. The game itself keeps
-running until you freeze it.
+still controller, so it ignores what moves the camera. Taking the camera up
+freezes the scene ([photo mode](#photo-mode)); **P** lets the game run on
+under the camera.
 
 | Action | Keyboard | Controller |
 |---|---|---|
@@ -23,24 +25,46 @@ running until you freeze it.
 | Move | **W A S D** | Left stick |
 | Down / up | **Q** / **E** | Left / right trigger |
 | Look | Arrow keys, or drag with the right mouse button | Right stick |
-| Zoom in / out | **Z** / **X** | (move closer with the left stick) |
+| Field of view (zoom in / out) | **Z** / **X** | D-pad up / down |
+| Roll | **[** / **]** | Hold the left shoulder, right stick left / right |
 | Faster / slower | **Shift** / **Ctrl** (held) | **A** / **B** (held) |
 | Next camera the game built | **C** | **X** |
 | Back to the view it started from | **R** | **Y** |
 | Freeze / resume the game (P works anywhere, camera on or off) | **P** | **Start** (while flying) |
-| Clean view: hide the panel and the game's 2D overlay | **H** | Left shoulder |
+| Clean view: hide the panel and the game's 2D overlay | **H** | Left shoulder (hides when let go, if the stick did not roll) |
 | Advance one frame while frozen; hold to keep stepping | **.** (period) | Right shoulder |
 | Turn to the next fighter | **\\** (backslash) | D-pad left |
 | Screenshot of the game's frame, without the panel | **F12** (works with the camera off too) | D-pad right (while flying) |
 
 While the camera flies, a panel near the top centre names the camera and whether
-the game is frozen; a line along the bottom lists the controls: the
+the game is frozen, shows the field of view as a slider and the roll in degrees,
+and a line along the bottom lists the controls: the
 keyboard's after a key was last used, the controller's after a controller was
 (and from the start on a Steam Deck). The camera starts where the game's
 camera was. Its speed scales with how far the game's camera stood from what
 it looked at, and it steps by the time since its last step, so it flies at
 the same speed at any frame rate. Giving the camera back resumes a frozen
 game.
+
+## Photo mode
+
+Taking the camera up puts it in photo mode: the scene freezes and the game's
+HUD is hidden, and a small strip of the controls stays over the picture. Take
+it with **F1**, **`** or a right-stick click, or, offline in a fight, choose
+**PHOTO MODE** above QUIT in the game's own pause menu; the pad of whoever
+paused then flies it. **B** or **Escape** leaves photo mode, and from the
+pause menu it goes back to the pause menu. On the keyboard B is **X** (unless
+you rebind it), so in photo mode X leaves instead of zooming out; the strip
+names the key. The
+strip and the panel are the runtime's, so a screenshot (**F12** or the d-pad's
+right) never has them. The rest of the controls are the free camera's: **P**
+freezes and resumes the scene, **H** shows or hides the HUD, and everything in
+the table above flies.
+
+The entry appears in the pause menu only while the free camera is allowed,
+and only offline: a Live fight or a synctest turns the camera off. Turning
+**Free Camera** on or off in **QUICK SETTINGS** adds or removes the entry at
+once.
 
 The launchers save the choice in `private/launcher.json` as `freeCamera`, and
 `tools/run_game.py` turns it into the variable.
@@ -59,9 +83,10 @@ frame at its rendering size.
 ## How it works
 
 DOA2U keeps five camera objects of 0xCE0 bytes from `0x00805F70`. The game's
-camera logic sets each one's eye (+0x00), target (+0x10), vertical field of
-view (+0x30) and roll (+0x34), both in radians, and keeps a working copy of
-them at +0xA8, +0xB8, +0xD8 and +0xDC. The camera task (`0x0003E490`, task
+camera logic sets each one's eye (+0x00), target (+0x10) and vertical field of
+view (+0x30), in radians for the angles, and keeps a working copy of them at
++0xA8, +0xB8 and +0xD8, and the roll (+0x34) with a working copy at +0xDC. Whether
+the game writes +0x34 is not checked; the free camera restores it either way. The camera task (`0x0003E490`, task
 slot 11) builds the frame's view and projection matrices (+0x150, +0x190)
 from that copy with `0x000399D0`, which takes the object in ESI. This is the
 layout and build of DOA3's cameras (`0x0002A540` there), compiled with SSE
@@ -71,12 +96,20 @@ angles from the working copy's own eye and target, as DOA3's does.
 Every direct call in the lifted program asks `recomp_lookup_manual` first, so
 `recomp-runtime/free_camera_adapter.c` wraps that build without changing the
 generated program or its hash. With the camera allowed, the wrapper puts the
-free camera's eye, target and field of view in both places and a level roll
-in the working copy, then runs the lifted build (`sub_000399D0`). The game
-then builds its matrices, and culls, for the free camera. When the camera is
-given back, the game's camera logic takes the object over again. The flying
-itself is `recomp-runtime/free_camera.c`, shared with the DOA3 and DOAXBV
-ports and tested by `free_camera_test.c`.
+free camera's eye, target, field of view and roll in both places (the roll
+at +0x34 and +0xDC), then runs the lifted build (`sub_000399D0`). The game
+then builds its matrices, and culls, for the free camera. The direction a
+positive roll tips the picture was not checked in a run. An object the camera
+leaves, by giving the camera back or by moving to the next one, gets back the
+values it held at +0x34 and +0xDC when the camera took it up, each as it was,
+and the flight itself starts level. The free camera restores them whether or
+not the game writes +0x34, so the free camera's roll does not tilt the picture
+the game's own build draws. When the camera is given back, the game's camera logic takes the object
+over again. The
+flying itself is `recomp-runtime/free_camera.c`, shared with the DOA3 and
+DOAXBV ports; the game's camera objects are `free_camera_object.c` and what
+the pad and keys ask for is `free_camera_input.c`. `free_camera_test.c` tests
+all three.
 
 The free camera flies the first camera object built after it is taken up; in
 fights that is the main view. It takes the next one built whenever the one it
@@ -151,6 +184,7 @@ stick's click goes to the camera and never to the game.
 | `RECOMP_FREE_CAMERA_AT=<n>` | Test: takes the camera up at the n-th camera build. |
 | `RECOMP_FREE_CAMERA_DRIFT=right,up,forward,turn,pitch` | Test: holds those controls (each -1 to 1) while flying. |
 | `RECOMP_FREE_CAMERA_FREEZE_AT=<frame>` | Test: freezes the scene at that presented frame (`RECOMP_FREE_CAMERA_HIDE=1` also hides the overlay). |
+| `RECOMP_FREE_CAMERA_PHOTO_EXIT_AT=<frame>` | Test: leaves photo mode at that presented frame, as **B** or **Escape** does. |
 | `RECOMP_FREE_CAMERA_TEST_AT=<frame>` | Test: requests a screenshot and turns the camera to the next fighter. |
 
 ## Recorded runs

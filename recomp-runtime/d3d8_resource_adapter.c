@@ -18,6 +18,8 @@ typedef struct OwnedResource {
     uint32_t allocation;
 } OwnedResource;
 static OwnedResource owned[OWNED_SLOTS];
+/* One past the last used slot; every slot from here on is zero. */
+static uint32_t owned_high_water;
 static bool inline_texture_active;
 static RecompD3dTextureDesc inline_texture;
 
@@ -34,7 +36,54 @@ void recomp_d3d8_resource_reset(void)
         }
     }
     memset(owned, 0, sizeof owned);
+    inline_texture = (RecompD3dTextureDesc){0};
+    owned_high_water = 0u;
     inline_texture_active = false;
+}
+
+/* Guest RAM holds the headers and the pool their storage. A rewind that kept
+   this table as it was would stop on a resource whose release it undoes, and
+   list twice one whose creation runs again. Only the slots below the high-water
+   mark are saved; the rest of the block is stale, so compare with _equal. */
+typedef struct ResourceState {
+    RecompD3dTextureDesc inline_texture;
+    uint32_t inline_texture_active;
+    uint32_t owned_count;
+    OwnedResource owned[OWNED_SLOTS];
+} ResourceState;
+
+size_t recomp_d3d8_resource_state_size(void) { return sizeof(ResourceState); }
+
+void recomp_d3d8_resource_state_save(void *state)
+{
+    ResourceState *out = state;
+    _Static_assert(sizeof(OwnedResource) == 2u * sizeof(uint32_t),
+        "OwnedResource must have no padding");
+    /* Zero header padding and unused inline_texture; the tail past owned_count stays stale and _equal skips it. */
+    memset(out, 0, offsetof(ResourceState, owned));
+    if (inline_texture_active) out->inline_texture = inline_texture;
+    out->inline_texture_active = inline_texture_active;
+    out->owned_count = owned_high_water;
+    memcpy(out->owned, owned, owned_high_water * sizeof *owned);
+}
+
+void recomp_d3d8_resource_state_restore(const void *state)
+{
+    const ResourceState *in = state;
+    if (in->owned_count < owned_high_water)
+        memset(owned + in->owned_count, 0, (owned_high_water - in->owned_count) * sizeof *owned);
+    owned_high_water = in->owned_count;
+    memcpy(owned, in->owned, owned_high_water * sizeof *owned);
+    inline_texture = in->inline_texture;
+    inline_texture_active = in->inline_texture_active != 0u;
+}
+
+bool recomp_d3d8_resource_state_equal(const void *left, const void *right, size_t size)
+{
+    const ResourceState *a = left, *b = right;
+    (void)size;
+    return memcmp(a, b, offsetof(ResourceState, owned)) == 0 &&
+        memcmp(a->owned, b->owned, a->owned_count * sizeof *a->owned) == 0;
 }
 
 static OwnedResource *ownership(uint32_t header)
@@ -50,6 +99,7 @@ static bool own(uint32_t header, uint32_t allocation)
     for (uint32_t i = 0u; i < OWNED_SLOTS; ++i) {
         if (owned[i].header == 0u) {
             owned[i] = (OwnedResource){header, allocation};
+            if (i >= owned_high_water) owned_high_water = i + 1u;
             return true;
         }
     }
@@ -71,6 +121,7 @@ static void destroy(uint32_t resource)
     if (entry->allocation != 0u) recomp_kernel_free_pool(entry->allocation);
     recomp_kernel_free_pool(resource);
     *entry = (OwnedResource){0};
+    while (owned_high_water != 0u && owned[owned_high_water - 1u].header == 0u) --owned_high_water;
 }
 
 static uint32_t reference(uint32_t resource, bool release)
@@ -262,11 +313,15 @@ static void create_vertex_buffer(void)
     header = recomp_kernel_allocate_pool(12u);
     if (header == 0u) goto returned;
     allocation = recomp_kernel_allocate_pool(length + 255u);
-    if (allocation == 0u || !own(header, allocation)) {
-        if (allocation != 0u) recomp_kernel_free_pool(allocation);
+    if (allocation == 0u) {
         recomp_kernel_free_pool(header);
         header = 0u;
         goto returned;
+    }
+    if (!own(header, allocation)) {
+        recomp_kernel_free_pool(allocation);
+        recomp_kernel_free_pool(header);
+        recomp_stop(2, "d3d8:owned-table-full");
     }
     put(header, 0x01000001u);
     put(header + 4u, (allocation + 255u) & ~255u);
@@ -319,11 +374,11 @@ static void get_surface_level(void)
     uint32_t texture = arg(0u), level = arg(1u);
     LevelView view = level_view(texture, level);
     uint32_t header = recomp_kernel_allocate_pool(24u);
-    if (header != 0u && !own(header, 0u)) {
-        recomp_kernel_free_pool(header);
-        header = 0u;
-    }
     if (header != 0u) {
+        if (!own(header, 0u)) {
+            recomp_kernel_free_pool(header);
+            recomp_stop(2, "d3d8:owned-table-full");
+        }
         reference(texture, false);
         const uint32_t words[6] = {0x01050001u, view.desc.data, 0u, view.format, view.size, texture};
         memcpy(recomp_memory(header, sizeof words), words, sizeof words);

@@ -5,6 +5,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import ssl
 import tempfile
 import unittest
 from unittest import mock
@@ -22,7 +23,9 @@ class PrerequisiteTests(unittest.TestCase):
         self.download = self.enterContext(mock.patch.object(
             prerequisites.urllib.request, "urlopen", side_effect=AssertionError("Unexpected download")))
         self.enterContext(mock.patch("builtins.print"))
-        self.enterContext(mock.patch.dict(os.environ, PATH="system-tools"))
+        # Absolute, as find_on_path only searches absolute PATH entries.
+        self.system_tools = str(self.root / "system-tools")
+        self.enterContext(mock.patch.dict(os.environ, PATH=self.system_tools))
 
     def llvm_mingw_zip(self):
         data = io.BytesIO()
@@ -39,11 +42,26 @@ class PrerequisiteTests(unittest.TestCase):
         self.assertEqual(clang.read_bytes(), b"clang")
         self.assertEqual(list((self.root / "private").iterdir()), [])
         self.download.assert_called_once_with(prerequisites.LLVM_MINGW_URL, timeout=60)
-        self.assertEqual(os.environ["PATH"], os.pathsep.join([str(clang.parent), "system-tools"]))
+        self.assertEqual(os.environ["PATH"], os.pathsep.join([str(clang.parent), self.system_tools]))
+
+    def test_path_toolchain_with_make_is_used_without_download(self):
+        bin_dir = self.root / "winget/bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "clang.exe").write_bytes(b"clang")
+        self.enterContext(mock.patch.object(prerequisites.sys, "platform", "win32"))
+        self.enterContext(mock.patch.object(prerequisites.shutil, "which", return_value=str(bin_dir / "clang.exe")))
+        # Plain LLVM without mingw32-make is not llvm-mingw, so it falls through to the pinned download.
+        self.download.side_effect = urllib.error.URLError("offline")
+        with self.assertRaisesRegex(ValueError, "Could not download"):
+            prerequisites.llvm_mingw(self.root)
+        (bin_dir / "mingw32-make.exe").write_bytes(b"make")
+        self.assertEqual(prerequisites.llvm_mingw(self.root), bin_dir / "clang.exe")
+        self.assertEqual(os.environ["PATH"].split(os.pathsep)[0], str(bin_dir))
 
     def test_failed_download_or_hash_installs_nothing(self):
         payload = self.llvm_mingw_zip()
         for failure, message in ((urllib.error.URLError("offline"), "Could not download"),
+                                 (urllib.error.URLError(ssl.SSLCertVerificationError()), "HTTPS scanning.*clang.exe"),
                                  (None, "SHA-256")):
             with self.subTest(message=message):
                 self.download.side_effect = failure or (lambda *args, **kwargs: io.BytesIO(payload))
@@ -96,6 +114,168 @@ class PrerequisiteTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 prerequisites.extract_xiso(self.root)
         self.assertEqual(list((self.root / "private").iterdir()), [])
+
+    def ffmpeg_zip(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("ffmpeg-test/bin/ffmpeg.exe", b"ffmpeg")
+            archive.writestr("ffmpeg-test/LICENSE", b"license")
+        return data.getvalue()
+
+    def test_ffmpeg_is_never_the_bare_name_that_a_working_directory_could_supply(self):
+        with mock.patch.object(prerequisites.sys, "platform", "linux"), \
+                mock.patch.object(prerequisites.shutil, "which", return_value=None):
+            self.assertIsNone(prerequisites.find_ffmpeg(self.root))
+            with self.assertRaisesRegex(FileNotFoundError, "tools/ffmpeg.*PATH"):
+                prerequisites.ffmpeg(self.root)
+
+    def test_ffmpeg_from_the_working_directory_is_refused(self):
+        # shutil.which prepends the working directory on Windows unless NoDefaultCurrentDirectoryInExePath
+        # is set, so a planted ffmpeg.exe there must not be returned.
+        planted = os.path.join(os.getcwd(), "ffmpeg.exe")
+        for found in (planted, os.path.join(os.curdir, "ffmpeg.exe")):
+            with self.subTest(found=found), \
+                    mock.patch.object(prerequisites.shutil, "which", return_value=found):
+                self.assertIsNone(prerequisites.find_ffmpeg(self.root))
+
+    def test_ffmpeg_searches_only_absolute_path_entries(self):
+        elsewhere = tempfile.gettempdir()
+        for entries, expected in ((("system-tools", os.curdir), ""), (("system-tools", elsewhere), elsewhere)):
+            with self.subTest(entries=entries), \
+                    mock.patch.dict(os.environ, PATH=os.pathsep.join(entries)), \
+                    mock.patch.object(prerequisites.shutil, "which", return_value=None) as which:
+                prerequisites.find_ffmpeg(self.root)
+            which.assert_called_once_with("ffmpeg", path=expected)
+
+    def test_bundled_ffmpeg_comes_before_path(self):
+        bundled = self.root / prerequisites.FFMPEG / "ffmpeg.exe"
+        bundled.parent.mkdir(parents=True)
+        bundled.write_bytes(b"ffmpeg")
+        with mock.patch.object(prerequisites.shutil, "which") as which:
+            self.assertEqual(prerequisites.find_ffmpeg(self.root), str(bundled))
+        which.assert_not_called()
+
+    def test_ffmpeg_partial_folder_is_reported_before_download(self):
+        (self.root / prerequisites.FFMPEG).mkdir(parents=True)
+        with mock.patch.object(prerequisites.sys, "platform", "win32"):
+            with self.assertRaisesRegex(ValueError, "exists but has no ffmpeg.exe"):
+                prerequisites.ffmpeg(self.root)
+        self.download.assert_not_called()
+
+    def test_ffmpeg_retries_antivirus_lock_and_installs_once(self):
+        payload = self.ffmpeg_zip()
+        self.download.side_effect = lambda *args, **kwargs: io.BytesIO(payload)
+        original = Path.replace
+        calls = []
+        def replace(path, target):
+            calls.append(path)
+            if len(calls) < 3: raise PermissionError("antivirus scan")
+            return original(path, target)
+        with mock.patch.object(prerequisites.sys, "platform", "win32"), \
+                mock.patch.object(prerequisites, "FFMPEG_SHA256", hashlib.sha256(payload).hexdigest()), \
+                mock.patch.object(Path, "replace", replace), \
+                mock.patch.object(prerequisites.time, "sleep") as sleep:
+            tool = prerequisites.ffmpeg(self.root)
+            self.assertEqual(prerequisites.ffmpeg(self.root), tool)
+        self.assertEqual(Path(tool).read_bytes(), b"ffmpeg")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(list((self.root / "private").iterdir()), [])
+
+    def ninja_zip(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("ninja.exe", b"ninja")
+        return data.getvalue()
+
+    def test_ninja_downloads_verified_binary_once(self):
+        payload = self.ninja_zip()
+        self.download.side_effect = lambda *args, **kwargs: io.BytesIO(payload)
+        with mock.patch.object(prerequisites.sys, "platform", "win32"), \
+                mock.patch.object(prerequisites.shutil, "which", return_value=None), \
+                mock.patch.object(prerequisites, "NINJA_SHA256", hashlib.sha256(payload).hexdigest()):
+            tool = prerequisites.ninja(self.root)
+            self.assertEqual(prerequisites.ninja(self.root), tool)
+        self.assertEqual(tool.read_bytes(), b"ninja")
+        self.assertEqual(list((self.root / "private").iterdir()), [])
+        self.download.assert_called_once_with(prerequisites.NINJA_URL, timeout=60)
+
+    def test_ninja_uses_path_without_download(self):
+        bin_dir = self.root / "path-ninja"
+        bin_dir.mkdir(parents=True)
+        existing = bin_dir / "ninja.exe"
+        existing.write_bytes(b"ninja")
+        with mock.patch.object(prerequisites.sys, "platform", "win32"), \
+                mock.patch.object(prerequisites.shutil, "which", return_value=str(existing)):
+            self.assertEqual(prerequisites.ninja(self.root), existing)
+        self.download.assert_not_called()
+
+    def test_prefetch_cmake_downloads_fetches_missing_and_skips_matching(self):
+        build_dir = self.root / "build"
+        present = build_dir / "present.bin"
+        present.parent.mkdir(parents=True)
+        present.write_bytes(b"already here")
+        present_hash = hashlib.sha256(b"already here").hexdigest()
+        missing_bytes = b"fresh download"
+        missing_hash = hashlib.sha256(missing_bytes).hexdigest()
+        downloads = (
+            ("present.bin", "https://example.invalid/present.bin", present_hash),
+            ("sub/missing.bin", "https://example.invalid/missing.bin", missing_hash),
+        )
+        self.download.side_effect = lambda *args, **kwargs: io.BytesIO(missing_bytes)
+        with mock.patch.object(prerequisites, "CMAKE_DOWNLOADS", downloads):
+            prerequisites.prefetch_cmake_downloads(build_dir, platform_name="win32")
+        self.assertEqual((build_dir / "sub/missing.bin").read_bytes(), missing_bytes)
+        self.download.assert_called_once_with("https://example.invalid/missing.bin", timeout=60)
+
+    def test_prefetch_cmake_downloads_linux_fetches_sdl3_only_when_system_lacks_it(self):
+        build_dir = self.root / "build-linux"
+        sdl_bytes, common_bytes = b"sdl3-src", b"smaa-src"
+        sdl_dl = (("sdl.tar.gz", "https://example.invalid/sdl.tar.gz",
+                   hashlib.sha256(sdl_bytes).hexdigest()),)
+        common_dl = (("common.tar.gz", "https://example.invalid/common.tar.gz",
+                      hashlib.sha256(common_bytes).hexdigest()),)
+        payloads = {"https://example.invalid/sdl.tar.gz": sdl_bytes,
+                    "https://example.invalid/common.tar.gz": common_bytes}
+        self.download.side_effect = lambda url, **kwargs: io.BytesIO(payloads[url])
+        with mock.patch.object(prerequisites, "CMAKE_LINUX_SDL3_DOWNLOAD", sdl_dl), \
+                mock.patch.object(prerequisites, "CMAKE_COMMON_DOWNLOADS", common_dl), \
+                mock.patch.object(prerequisites, "_has_system_sdl3", return_value=True):
+            prerequisites.prefetch_cmake_downloads(build_dir, platform_name="linux")
+        self.assertFalse((build_dir / "sdl.tar.gz").exists())
+        self.assertEqual((build_dir / "common.tar.gz").read_bytes(), common_bytes)
+        with mock.patch.object(prerequisites, "CMAKE_LINUX_SDL3_DOWNLOAD", sdl_dl), \
+                mock.patch.object(prerequisites, "CMAKE_COMMON_DOWNLOADS", common_dl), \
+                mock.patch.object(prerequisites, "_has_system_sdl3", return_value=False), \
+                mock.patch.object(prerequisites, "_find_cached_sdl3_cmake_dir", return_value=None):
+            prerequisites.prefetch_cmake_downloads(build_dir, platform_name="linux")
+        self.assertEqual((build_dir / "sdl.tar.gz").read_bytes(), sdl_bytes)
+
+    def test_ensure_linux_sdl3_cache_reuses_ready_prefix_and_skips_when_system_has_sdl3(self):
+        cache_root = self.root / "xdg-cache"
+        with mock.patch.object(prerequisites, "_has_system_sdl3", return_value=True):
+            self.assertIsNone(prerequisites.ensure_linux_sdl3_cache(self.root / "build", cache_root=cache_root))
+        prefix = prerequisites.linux_sdl3_cache_dir(cache_root)
+        cmake_dir = prefix / "lib" / "cmake" / "SDL3"
+        cmake_dir.mkdir(parents=True)
+        (cmake_dir / "SDL3Config.cmake").write_text("# cached\n", encoding="utf-8")
+        (prefix / ".doa2u-sdl3-ready").write_text(prerequisites._linux_sdl3_stamp(), encoding="utf-8")
+        with mock.patch.object(prerequisites, "_has_system_sdl3", return_value=False), \
+                mock.patch.object(prerequisites.subprocess, "run") as run:
+            found = prerequisites.ensure_linux_sdl3_cache(self.root / "build", cache_root=cache_root)
+        self.assertEqual(found, cmake_dir)
+        run.assert_not_called()
+        # A stale stamp invalidates the cached prefix.
+        (prefix / ".doa2u-sdl3-ready").write_text("stale\n", encoding="utf-8")
+        self.assertIsNone(prerequisites._find_cached_sdl3_cmake_dir(prefix))
+
+    def test_cmake_downloads_stay_in_sync_with_cmakelists(self):
+        cmake_text = (Path(__file__).resolve().parents[1] / "recomp-runtime/CMakeLists.txt").read_text(
+            encoding="utf-8")
+        for rel, url, digest in prerequisites.CMAKE_DOWNLOADS + prerequisites.CMAKE_LINUX_SDL3_DOWNLOAD:
+            with self.subTest(rel=rel):
+                self.assertIn(digest, cmake_text)
+                self.assertIn(url.rsplit("/", 1)[-1], cmake_text)
 
 
 if __name__ == "__main__":

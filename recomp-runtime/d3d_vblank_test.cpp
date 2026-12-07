@@ -6,20 +6,62 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 static unsigned waits;
+static uint64_t last_deadline;
+static uint32_t current_thread = 1u;
 static bool fast_forward;
 static bool fast_forward_hook() { return fast_forward; }
 extern "C" void recomp_kernel_wait_for_vblank(uint64_t deadline)
 {
     ++waits;
+    last_deadline = deadline;
     recomp_xapi_skip_wait(deadline);
 }
+extern "C" uint32_t recomp_kernel_current_thread_id(void) { return current_thread; }
 
 int main()
 {
     using Clock = std::chrono::steady_clock;
     using namespace std::chrono_literals;
+    // Under the frame clock the presenter holds real presents to a 60 Hz host
+    // grid; offline and fast-forwarded presents stay immediate.
+    const auto pace = [](unsigned presents) {
+        const auto start = Clock::now();
+        for (unsigned i = 0; i < presents; ++i) recomp_d3d_pace_present(nullptr, nullptr);
+        return Clock::now() - start;
+    };
+    if (pace(2u) >= 8ms) {
+        std::fprintf(stderr, "pacing: an offline present waited\n");
+        return 1;
+    }
+    recomp_xapi_frame_clock_set_enabled(true);
+    const auto paced = pace(8u);
+    if (paced < 100ms) {
+        std::fprintf(stderr, "pacing: 8 frame-clock presents took %lld us\n",
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(paced).count()));
+        return 1;
+    }
+    recomp_xapi_fast_forward = fast_forward_hook;
+    fast_forward = true;
+    if (pace(4u) >= 50ms) {
+        std::fprintf(stderr, "pacing: a fast-forwarded present waited\n");
+        return 1;
+    }
+    fast_forward = false;
+    recomp_xapi_fast_forward = nullptr;
+    recomp_xapi_frame_clock_set_enabled(false);
+    // A VRR present waits for its 1/fps slot; a late one presents now and moves the grid.
+    if (recomp_d3d_vrr_slot(1000000000, 1000000001) != 1016666666 ||
+        recomp_d3d_vrr_slot(1016666666, 1040000000) != 1040000000 ||
+        recomp_d3d_vrr_slot(1040000000, 1040000000) != 1056666666 ||
+        recomp_d3d_vrr_slot(1000000000, 1000000001, 120u) != 1008333333 ||
+        recomp_d3d_vrr_slot(1000000000, 1000000001, 180u) != 1005555555 ||
+        recomp_d3d_vrr_slot(1000000000, 1000000001, 240u) != 1004166666) {
+        std::fprintf(stderr, "vrr: present slots left the 1/fps grid\n");
+        return 1;
+    }
     // Under the frame clock, Swap is the vblank: a wait each frame must not
     // round up to the refresh after the frame's end and run time double.
     recomp_xapi_frame_clock_set_enabled(true);
@@ -102,5 +144,57 @@ int main()
         std::fprintf(stderr, "vblank: paced wait after fast-forward used host time\n");
         return 1;
     }
-    return 0;
+    // A waiter kept off the CPU past refreshes is handed each one it missed
+    // (CRI refills its streams once per wake, issue #145), a few at most.
+    constexpr uint64_t interval_ns = 1000000000u / 60u;
+    uint64_t seen = 0;
+    // A loaded host (macOS CI) can oversleep past the catch-up limit (a next
+    // refresh within five intervals, 83 ms, of the one seen), which rightly
+    // resumes at the next refresh; sleep again then. The time counts from the
+    // refresh seen, on its clock, with 13 ms left for the first wait to start.
+    bool fits = false;
+    for (unsigned attempt = 0; attempt < 5 && !fits; ++attempt) {
+        recomp_d3d_vblank_reset();
+        recomp_d3d_wait_vblank();
+        seen = last_deadline;
+        std::this_thread::sleep_for(50ms);  // three refreshes
+        fits = recomp_xapi_performance_counter() - seen < 70000000u;
+    }
+    // A host that never fits reports a skip (77), not a pass, after the rest.
+    if (!fits) std::fprintf(stderr, "vblank: the host overslept every try; late-waiter check skipped\n");
+    for (uint64_t i = 1; fits && i <= 3; ++i) {
+        recomp_d3d_wait_vblank();
+        if (last_deadline != seen + i * interval_ns) {
+            std::fprintf(stderr, "vblank: a late waiter lost missed refresh %llu\n",
+                static_cast<unsigned long long>(i));
+            return 1;
+        }
+    }
+    current_thread = 2u;  // another thread has missed nothing of its own
+    const uint64_t other_start = recomp_xapi_performance_counter();
+    recomp_d3d_wait_vblank();
+    if (last_deadline < other_start) {
+        std::fprintf(stderr, "vblank: a first wait was handed a past refresh\n");
+        return 1;
+    }
+    current_thread = 1u;
+    std::this_thread::sleep_for(150ms);  // past the catch-up limit: resume at the next refresh
+    const uint64_t resume_start = recomp_xapi_performance_counter();
+    recomp_d3d_wait_vblank();
+    if (last_deadline < resume_start) {
+        std::fprintf(stderr, "vblank: a long stall replayed its missed refreshes\n");
+        return 1;
+    }
+    // Present's wait for a pending flip never takes a missed refresh.
+    std::this_thread::sleep_for(35ms);  // two or three refreshes
+    recomp_d3d_wait_present();
+    uint64_t pending[RECOMP_D3D_VBLANK_STATE_WORDS];
+    recomp_d3d_vblank_state_save(pending);
+    waits = 0;
+    recomp_d3d_wait_present();
+    if (waits != 1u || last_deadline < pending[1]) {
+        std::fprintf(stderr, "vblank: Present queued a flip on a pending refresh\n");
+        return 1;
+    }
+    return fits ? 0 : 77;
 }

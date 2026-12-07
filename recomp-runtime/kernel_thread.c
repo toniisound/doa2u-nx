@@ -176,19 +176,32 @@ static uint64_t interrupt_time(void)
     return count / freq * 10000000ull + count % freq * 10000000ull / freq;
 }
 
+/* On the frame clock every read inside a frame returns its end, so a thread
+   that sleeps one 60 Hz period (166,667 x 100 ns, 34 ns past a frame) woke at
+   the second frame's end instead of the next, at 30 Hz. A deadline that close
+   to a frame's end is due at it. */
+static bool due_by(uint64_t deadline)
+{
+    enum { FRAME_SLACK = 100u }; /* 10 us */
+    const uint64_t now = interrupt_time();
+    return now >= deadline || (recomp_xapi_frame_clock_enabled() && deadline - now <= FRAME_SLACK);
+}
+
 static uint64_t system_time(void)
 {
     /* Frame-locked guest time: the host wall clock differs on every replay,
-       so UTC rides the same counter as interrupt time. */
+       so UTC rides the same counter as interrupt time. The offset keeps a
+       switch into the frame clock continuous with the host clock. */
     if (recomp_xapi_frame_clock_enabled()) {
-        return 116444736000000000ull + recomp_xapi_performance_counter() / 100u;
+        return 116444736000000000ull + recomp_xapi_performance_counter() / 100u +
+            recomp_xapi_frame_clock_utc_offset();
     }
     struct timespec now;
     if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
         recomp_stop(2, "thread:system-time");
     }
     return ((uint64_t)now.tv_sec + 11644473600ull) * 10000000ull +
-        (uint64_t)now.tv_nsec / 100ull;
+        (uint64_t)now.tv_nsec / 100ull + recomp_xapi_host_utc_skip();
 }
 
 static uint64_t wait_deadline(uint32_t timeout)
@@ -234,7 +247,7 @@ void recomp_kernel_thread_reset(void)
 static bool expire_timer(uint32_t timer)
 {
     uint64_t due = *recomp_memory_u64(timer + TIMER_DUE_TIME);
-    if (due == 0u || interrupt_time() < due) return false;
+    if (due == 0u || !due_by(due)) return false;
     *recomp_memory_u32(timer + DISPATCHER_SIGNAL_STATE) = 1u;
     *recomp_memory_u64(timer + TIMER_DUE_TIME) = 0u;
     uint32_t dpc = *recomp_memory_u32(timer + TIMER_DPC);
@@ -362,7 +375,7 @@ static bool thread_ready(GuestThread *thread)
             for (uint32_t i = 0u; i < thread->object_count; ++i)
                 consume_object(thread->objects[i]);
             thread->wait_result = THREAD_STATUS_SUCCESS;
-        } else if (interrupt_time() >= thread->deadline) {
+        } else if (due_by(thread->deadline)) {
             thread->wait_result = thread->object_count == 0u
                 ? THREAD_STATUS_SUCCESS : THREAD_STATUS_TIMEOUT;
         } else {
@@ -405,6 +418,15 @@ static void preempt_higher_priority(void)
     if (selected != current_thread) switch_thread(selected);
 }
 
+static void drain_expired_timers(void)
+{
+    if (recomp_kernel_expire_timers() != 0u) {
+        RecompRegisters saved = recomp_runtime.registers;
+        recomp_kernel_drain_dpcs();
+        recomp_runtime.registers = saved;
+    }
+}
+
 static void schedule(void)
 {
     GuestThread *outgoing = &threads[current_thread];
@@ -415,11 +437,7 @@ static void schedule(void)
         uint64_t earliest = UINT64_MAX;
         bool host_wait = false;
         /* Idle time is when the real kernel would run expired timer DPCs. */
-        if (recomp_kernel_expire_timers() != 0u) {
-            RecompRegisters saved = recomp_runtime.registers;
-            recomp_kernel_drain_dpcs();
-            recomp_runtime.registers = saved;
-        }
+        drain_expired_timers();
         for (unsigned i = 0u; i < MAX_EVENTS; ++i) {
             uint64_t due = armed_timers[i] ? *recomp_memory_u64(armed_timers[i] + TIMER_DUE_TIME) : 0u;
             if (due != 0u && due < earliest) earliest = due;
@@ -501,14 +519,10 @@ static void schedule(void)
     }
 }
 
-void recomp_kernel_poll(void)
+/* The ready thread of the highest priority at or above the current one,
+   round-robin among equals; the current thread when there is none. */
+static unsigned ready_peer_or_higher(void)
 {
-    if (!scheduler_started) return;
-    /* Guest time, never host time: a replayed frame has to preempt at the same
-       points, and the frame clock only moves when the guest reads it. */
-    const uint64_t now = recomp_xapi_performance_counter();
-    if (now < poll_slice) return;
-    poll_slice = now + UINT64_C(1000000);
     unsigned selected = current_thread;
     for (unsigned step = 1u; step < MAX_THREADS; ++step) {
         unsigned index = (current_thread + step) % MAX_THREADS;
@@ -518,6 +532,18 @@ void recomp_kernel_poll(void)
             selected = index;
         }
     }
+    return selected;
+}
+
+void recomp_kernel_poll(void)
+{
+    if (!scheduler_started) return;
+    /* Guest time, never host time: a replayed frame has to preempt at the same
+       points, and the frame clock only moves when the guest reads it. */
+    const uint64_t now = recomp_xapi_performance_counter();
+    if (now < poll_slice) return;
+    poll_slice = now + UINT64_C(1000000);
+    const unsigned selected = ready_peer_or_higher();
     if (selected != current_thread) switch_thread(selected);
 }
 
@@ -996,9 +1022,18 @@ static void bridge_nt_user_io_apc_dispatcher(void)
     kernel_return(3u, 0u);
 }
 
+/* A yield runs a ready thread of the same or higher priority first. CRI's two
+   priority-9 vblank threads yield right after each wake, before their audio
+   work; the plain round-robin handed that to the priority-8 game, and on the
+   frame clock nothing preempts the game again before the next frame, so the
+   voice streams refilled at 30 Hz and ran dry. With no such thread the yield
+   still lets lower ones run, as NT's does. */
 static void bridge_nt_yield_execution(void)
 {
-    schedule();
+    drain_expired_timers();
+    const unsigned selected = ready_peer_or_higher();
+    if (selected != current_thread) switch_thread(selected);
+    else schedule();
     kernel_return(0u, THREAD_STATUS_SUCCESS);
 }
 
@@ -1018,15 +1053,40 @@ static void bridge_obf_dereference_object(void)
     kernel_return_caller_cleanup(0u);
 }
 
+/* The snapshot packs the slots in use: the thread records, then the events, then
+   the armed timers, each up to its last nonzero slot. The bytes past that are
+   stale, so compare with _equal. */
 typedef struct KernelThreadState {
-    GuestThread threads[MAX_THREADS];
-    unsigned current_thread;
-    bool scheduler_started;
     uint64_t poll_slice;
-    SyntheticEvent events[MAX_EVENTS];
+    uint32_t current_thread;
+    uint32_t scheduler_started;
     uint32_t next_event_handle;
-    uint32_t armed_timers[MAX_EVENTS];
+    uint32_t thread_count, event_count, timer_count;
+    uint8_t data[MAX_THREADS * sizeof(GuestThread) + MAX_EVENTS * (sizeof(SyntheticEvent) + sizeof(uint32_t))];
 } KernelThreadState;
+
+/* Threads are never released and take the lowest free slot, so the used ones
+   lead the table; events and timers free in the middle and trim the tail. */
+static unsigned used_threads(void)
+{
+    unsigned count = MAX_THREADS;
+    while (count != 0u && threads[count - 1u].handle == 0u) --count;
+    return count;
+}
+
+static unsigned used_events(void)
+{
+    unsigned count = MAX_EVENTS;
+    while (count != 0u && events[count - 1u].handle == 0u) --count;
+    return count;
+}
+
+static unsigned used_timers(void)
+{
+    unsigned count = MAX_EVENTS;
+    while (count != 0u && armed_timers[count - 1u] == 0u) --count;
+    return count;
+}
 
 /* Between switches each guest thread parks on its own native stack. That
    continuation is host state the guest cannot rebuild, so a rewind puts it
@@ -1048,7 +1108,9 @@ size_t recomp_kernel_thread_fiber_state_size(void)
 void recomp_kernel_thread_fiber_state_save(void *state)
 {
     KernelThreadFiberState *out = state;
-    memset(out, 0, sizeof *out);
+    /* Each slot's 64 KB stack copy is written only up to its used bytes. */
+    for (unsigned i = 0u; i < MAX_THREADS; ++i)
+        memset(&out->threads[i], 0, offsetof(KernelThreadFiber, native.stack));
     for (unsigned i = 0u; i < MAX_THREADS; ++i) {
         if (threads[i].native_fiber == NULL || i == current_thread) continue;
         /* A converted thread keeps the runner's own stack; its guest state
@@ -1095,25 +1157,44 @@ size_t recomp_kernel_thread_state_size(void)
 void recomp_kernel_thread_state_save(void *state)
 {
     KernelThreadState *out = state;
-    memcpy(out->threads, threads, sizeof out->threads);
+    out->thread_count = used_threads();
+    out->event_count = used_events();
+    out->timer_count = used_timers();
     out->current_thread = current_thread;
     out->scheduler_started = scheduler_started;
     out->poll_slice = poll_slice;
-    memcpy(out->events, events, sizeof out->events);
     out->next_event_handle = next_event_handle;
-    memcpy(out->armed_timers, armed_timers, sizeof out->armed_timers);
+    uint8_t *at = out->data;
+    memcpy(at, threads, out->thread_count * sizeof *threads), at += out->thread_count * sizeof *threads;
+    memcpy(at, events, out->event_count * sizeof *events), at += out->event_count * sizeof *events;
+    memcpy(at, armed_timers, out->timer_count * sizeof *armed_timers);
+}
+
+bool recomp_kernel_thread_state_equal(const void *left, const void *right, size_t size)
+{
+    const KernelThreadState *a = left;
+    (void)size;
+    return memcmp(left, right, offsetof(KernelThreadState, data) +
+        a->thread_count * sizeof(GuestThread) + a->event_count * sizeof(SyntheticEvent) +
+        a->timer_count * sizeof(uint32_t)) == 0;
 }
 
 void recomp_kernel_thread_state_restore(const void *state)
 {
     const KernelThreadState *in = state;
-    memcpy(threads, in->threads, sizeof threads);
+    const unsigned live = used_threads();
+    const uint8_t *at = in->data;
+    if (in->thread_count < live)
+        memset(threads + in->thread_count, 0, (live - in->thread_count) * sizeof *threads);
+    memcpy(threads, at, in->thread_count * sizeof *threads), at += in->thread_count * sizeof *threads;
+    memset(events, 0, sizeof events);
+    memcpy(events, at, in->event_count * sizeof *events), at += in->event_count * sizeof *events;
+    memset(armed_timers, 0, sizeof armed_timers);
+    memcpy(armed_timers, at, in->timer_count * sizeof *armed_timers);
     current_thread = in->current_thread;
-    scheduler_started = in->scheduler_started;
+    scheduler_started = in->scheduler_started != 0u;
     poll_slice = in->poll_slice;
-    memcpy(events, in->events, sizeof events);
     next_event_handle = in->next_event_handle;
-    memcpy(armed_timers, in->armed_timers, sizeof armed_timers);
 }
 
 bool recomp_kernel_thread_state_restorable(const void *state)
@@ -1129,7 +1210,12 @@ bool recomp_kernel_thread_state_restorable(const void *state)
     /* The restore would drop a fiber created since the save, or name one
        that was replaced. */
     for (unsigned i = 0u; i < MAX_THREADS; ++i) {
-        if (in->threads[i].native_fiber != threads[i].native_fiber) {
+        void *saved_fiber = NULL;
+        if (i < in->thread_count)
+            memcpy(&saved_fiber,
+                in->data + i * sizeof(GuestThread) + offsetof(GuestThread, native_fiber),
+                sizeof saved_fiber);
+        if (saved_fiber != threads[i].native_fiber) {
             fprintf(stderr, "recomp thread: thread %u fiber changed since the save\n", i);
             return false;
         }

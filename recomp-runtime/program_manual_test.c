@@ -38,8 +38,8 @@ uint8_t *recomp_memory(uint32_t address, size_t width)
     if (address >= 0x3000u && address + width <= 0x3000u + sizeof guest_path)
         return (uint8_t *)&guest_path[address - 0x3000u];
     if (address >= 0x4000u && address + width <= 0x4000u + sizeof aix) return &aix[address - 0x4000u];
-    if (address == 0x003c2cecu && width == sizeof nine_sixteenths) return (uint8_t *)&nine_sixteenths;
-    if (address == 0x00877ea0u && width == sizeof back_buffer_shape) return (uint8_t *)&back_buffer_shape;
+    if (address == 0x003c2cecu && width == sizeof nine_sixteenths) return (uint8_t *)(void *)&nine_sixteenths;
+    if (address == 0x00877ea0u && width == sizeof back_buffer_shape) return (uint8_t *)(void *)&back_buffer_shape;
     if (address < 0x2000u || address + width > 0x2000u + sizeof scene) abort();
     return &scene[address - 0x2000u];
 }
@@ -64,6 +64,15 @@ void recomp_dispatch_indirect_site(uint32_t address, uint32_t saved_esp, const c
     guest_calls[guest_call_count++] = address;
     if (address == 0x000fa3d0u) aix[1] = 2u; /* a yielded frame lets CRI's server start the AIX */
     recomp_runtime.registers.eax = address == 0x000fa170u ? finished : 0u;
+}
+
+/* program_manual.c now binds the Live guest API first. This test installs no
+   backend, so no Live path runs; this one stands in for the kernel host's pool
+   allocator, which the QoS and search scratch would use. */
+uint32_t recomp_kernel_allocate_pool(uint32_t size)
+{
+    (void)size;
+    return 0u;
 }
 
 RecompFunction recomp_d3d8_lookup_manual(uint32_t address)
@@ -96,7 +105,13 @@ RecompFunction recomp_dsound_api_lookup_manual(uint32_t address)
     return NULL;
 }
 
-RecompFunction recomp_netplay_guest_lookup_manual(uint32_t address)
+RecompFunction recomp_live_fight_lookup(uint32_t address)
+{
+    (void)address;
+    return NULL;
+}
+
+RecompFunction recomp_game_decomp_lookup_manual(uint32_t address)
 {
     (void)address;
     return NULL;
@@ -131,7 +146,37 @@ RecompFunction recomp_free_camera_lookup_manual(uint32_t address)
     (void)address;
     return NULL;
 }
+RecompFunction recomp_select_memory_lookup_manual(uint32_t address)
+{
+    (void)address;
+    return NULL;
+}
 RecompFunction recomp_cpu_costume_lookup_manual(uint32_t address)
+{
+    (void)address;
+    return NULL;
+}
+RecompFunction recomp_combo_hud_lookup_manual(uint32_t address)
+{
+    (void)address;
+    return NULL;
+}
+RecompFunction recomp_game_hud_text_lookup_manual(uint32_t address)
+{
+    (void)address;
+    return NULL;
+}
+RecompFunction recomp_hold_feedback_lookup_manual(uint32_t address)
+{
+    (void)address;
+    return NULL;
+}
+RecompFunction recomp_hit_voice_lookup_manual(uint32_t address)
+{
+    (void)address;
+    return NULL;
+}
+RecompFunction recomp_ko_replay_lookup_manual(uint32_t address)
 {
     (void)address;
     return NULL;
@@ -147,6 +192,26 @@ RecompFunction recomp_pc_settings_lookup_manual(uint32_t address)
     return NULL;
 }
 RecompFunction recomp_menu_quit_lookup_manual(uint32_t address)
+{
+    (void)address;
+    return NULL;
+}
+RecompFunction recomp_menu_categories_lookup_manual(uint32_t address)
+{
+    (void)address;
+    return NULL;
+}
+RecompFunction recomp_fight_menu_lookup_manual(uint32_t address)
+{
+    (void)address;
+    return NULL;
+}
+RecompFunction recomp_story_roster_lookup_manual(uint32_t address)
+{
+    (void)address;
+    return NULL;
+}
+RecompFunction recomp_vs_cpu_lookup_manual(uint32_t address)
 {
     (void)address;
     return NULL;
@@ -173,7 +238,7 @@ static int test_culling_shape(void)
 {
     const struct { uint32_t flags; float aspect, seen, reflection; } cases[] = {
         {0x004e0000u, 32.0f / 9.0f, 0.5625f, 1.5f},     /* 4:3 mode reads 3/4 elsewhere */
-        {0x004f0000u, 16.0f / 9.0f, 0.5625f, 1.5f},
+        {0x004f0000u, 16.0f / 9.0f, 0.5625f, 16.0f / 9.0f},
         {0x004f0000u, 32.0f / 9.0f, 9.0f / 32.0f, 32.0f / 9.0f},
     };
     const uint32_t wrapped[] = {0x00034e10u, 0x00036490u};

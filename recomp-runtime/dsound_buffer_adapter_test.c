@@ -2,6 +2,7 @@
 #include "dsound_buffer_adapter.h"
 #include "dsound_buffer_model.h"
 #include "dsound_api_adapter.h"
+#include "dsound_hrtf.h"
 #include "audio_output.h"
 #include "kernel_abi.h"
 #include "stop_report.h"
@@ -20,9 +21,9 @@ static uint32_t memory[RECOMP_XBOX_RAM_SIZE / 4u];
 static uint32_t cursor, owners = 1u, device = DEVICE, allocated, freed;
 static int fail_after = -1;
 static struct Allocation { uint32_t base, size; int live; } allocations[1024];
-static uint64_t now;
+static uint64_t now, wall;
 static int ready = 1, muted;
-static uint32_t output_calls, resets;
+static uint32_t output_calls, resets, route_calls;
 static float listener[6], route_dry[18], route_wet[6];
 static uint32_t speakers = 2u;
 static uint32_t route_channels;
@@ -57,6 +58,7 @@ uint8_t *recomp_memory(uint32_t address, size_t size)
 }
 uint32_t *recomp_memory_u32_checked(uint32_t address) { return (uint32_t *)(void *)recomp_memory(address, 4); }
 uint64_t recomp_test_dsound_now_ms(void) { return now; }
+uint64_t recomp_test_dsound_wall_ms(void) { return wall; }
 uint32_t recomp_dsound_current_device(void) { return device; }
 void recomp_dsound_require_device(uint32_t handle) { CHECK(handle == device && device && ready); }
 void recomp_dsound_device_add_owner(void) { ++owners; }
@@ -70,6 +72,7 @@ void recomp_dsound_listener_vectors(float vectors[6]) { memcpy(vectors, listener
 int recomp_audio_output_set_voice_routing(uint32_t slot, uint32_t channels, const float *dry, const float *wet)
 {
     CHECK(slot < 256u && channels >= 1u && channels <= 3u && dry && wet);
+    ++route_calls;
     route_channels = channels;
     memcpy(route_dry, dry, speakers * channels * sizeof *dry);
     memcpy(route_wet, wet, 2u * channels * sizeof *wet);
@@ -142,7 +145,7 @@ static void fixture(uint16_t tag, uint16_t channels, uint32_t bytes)
     CHECK(allocated == freed);
     memset(allocations, 0, sizeof allocations);
     allocated = freed = 0; cursor = 0x10000u; owners = 1u; device = DEVICE;
-    fail_after = -1; now = 0; ready = 1; muted = 0; output_calls = resets = 0;
+    fail_after = -1; now = wall = 0; ready = 1; muted = 0; output_calls = resets = 0;
     memset(&output, 0, sizeof output);
     write32(DEVICE, DEVICE_SETTINGS);
     memset(recomp_memory(DESC, 24), 0, 24);
@@ -289,6 +292,33 @@ static void test_hidden_frames(void)
     recomp_dsound_buffer_set_output_suppressed(false);
     CHECK(CALL(0x364802, handle, 0, 0, 0) == 0 && resets == before + 1);
     CHECK(CALL(0x363641, handle) == 0);
+
+    /* A create run again after a rewind saves the same bytes, as SyncTest compares them. */
+    fixture(1, 1, 0);
+    const size_t size = recomp_dsound_buffer_state_size();
+    uint8_t *start = malloc(size), *first = malloc(size), *again = malloc(size);
+    CHECK(start && first && again);
+    /* The snapshot packs the live buffers: stale bytes past it must not matter. */
+    memset(start, 0xaa, size); memset(first, 0x55, size); memset(again, 0xaa, size);
+    const uint32_t mark = cursor, marked = allocated;
+    recomp_dsound_buffer_state_save(start);
+    (void)create();
+    recomp_dsound_buffer_state_save(first);
+    CHECK(!recomp_dsound_buffer_state_equal(start, first, size));
+    recomp_dsound_buffer_state_restore(start);
+    cursor = mark; allocated = marked; owners = 1u; /* rewind the stubbed guest heap too */
+    handle = create();
+    recomp_dsound_buffer_state_save(again);
+    CHECK(recomp_dsound_buffer_state_equal(first, again, size));
+    /* Restoring the one-buffer state, then the empty one, leaves no buffer behind. */
+    recomp_dsound_buffer_state_restore(first);
+    recomp_dsound_buffer_state_restore(start);
+    memset(again, 0x55, size);
+    recomp_dsound_buffer_state_save(again);
+    CHECK(recomp_dsound_buffer_state_equal(start, again, size));
+    recomp_dsound_buffer_state_restore(first);
+    CHECK(CALL(0x363641, handle) == 0);
+    free(start); free(first); free(again);
 }
 static void test_adpcm(void)
 {
@@ -343,7 +373,7 @@ static void test_validation_and_guards(void)
     CHECK(read32(read32(handle) + 0x24u) == 1u &&
         *recomp_memory_i8(read32(handle) + 0x28u) == 10);
     expect_stop(0x365159, handle, "dsound:buffer-not-3d");
-    expect_stop(0x366257, handle, "dsound:stream-unbound");
+    CHECK(recomp_dsound_buffer_lookup_manual(0x366257) == NULL);
     CHECK(recomp_dsound_buffer_lookup_manual(0x1234) == NULL);
     stop_armed = 1;
     if (setjmp(stop_environment) == 0) { CALL(0x364802, handle, 0, 0, 4); CHECK(0); }
@@ -395,7 +425,7 @@ static void test_3d(void)
     CHECK(output.bits == 32 && output.channels == 3 && output.rate == 48000 && output.bytes >= 900 * 12);
     const float *ears = (const float *)(const void *)output.pcm;
     /* Equal ears settle at in / (1 - feed / (1 - pole)) through the crosstalk canceller. */
-    const float pole = (float)0x7645a1 / 0x800000, feed = (float)(0xf88313 - 0x1000000) / 0x800000;
+    const float pole = RECOMP_XTALK_POLE, feed = RECOMP_XTALK_FEED;
     CHECK(near(ears[2400], 1000.f / 16 / 32768 / (1 - feed / (1 - pole))) && ears[2401] == ears[2400] &&
         near(ears[2402], 1000.f / 32768));
     /* Default 3D bins: doubled ears to their sides; I3DL2 (route 4) takes the unfiltered voice. */
@@ -421,9 +451,20 @@ static void test_3d(void)
     CHECK(route_dry[0] == 0 && route_dry[8] == 0 && near(route_dry[12], .2f) && near(route_dry[16], .2f));
     speakers = 2;
     CHECK(CALL(0x3651a1, handle, 0, 0, fbits(10), 1) == 0);
-    /* Listener commit: at the source, only the center split remains. */
-    listener[2] = 10; recomp_dsound_buffers_refresh_routing();
+    /* Listener commit: at the source, only the center split remains.
+       refresh_3d skips 2D buffers while still refreshing 3D voices. */
+    write32(DESC + 4, 0u);
+    CHECK(CALL(0x365fbc, DEVICE, DESC, OUTPUT, 0) == 0);
+    uint32_t handle_2d = read32(OUTPUT);
+    write32(DESC + 4, 0x40010u);
+    uint32_t routes_before = route_calls;
+    listener[2] = 10; recomp_dsound_buffers_refresh_3d();
+    CHECK(route_calls == routes_before + 1u);
     CHECK(near(route_dry[4], 2 * powf(10, -249 / 2000.f)));
+    routes_before = route_calls;
+    recomp_dsound_buffers_refresh_routing();
+    CHECK(route_calls == routes_before + 2u);
+    CHECK(CALL(0x363641, handle_2d) == 0);
     /* Approaching at half the speed of sound plays 1.5x: 1000 Hz becomes 1500 Hz. */
     listener[2] = 0; now = 100;
     CHECK(CALL(0x36489e, handle, OUTPUT, 0) == 0);
@@ -439,11 +480,370 @@ static void test_3d(void)
     stop_armed = 0;
 }
 
+static int16_t first_sample(void) { return ((int16_t *)(void *)output.pcm)[0]; }
+
+/* On the frame-locked clock, output plays real time from its own place while
+   the guest's cursor follows guest time. */
+static void test_real_clock_output(void)
+{
+    fixture(1, 1, 0);
+    recomp_dsound_buffer_set_frame_clock(true);
+    uint32_t handle = create();
+    for (uint16_t i = 0; i < 1000; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 2000) == 0 && CALL(0x364802, handle, 0, 0, 0) == 0);
+    recomp_dsound_buffers_pump();
+    /* Slow frames: a one-shot plays 20 ms while guest time moves 10. */
+    now = 10; wall = 20; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 40 && first_sample() == 0);
+    CHECK(CALL(0x36489e, handle, OUTPUT, 0) == 0 && read32(OUTPUT) == 20);
+    /* Under 10 ms of real time waits for more. */
+    uint32_t calls = output_calls;
+    wall = 25; recomp_dsound_buffers_pump(); CHECK(output_calls == calls);
+    /* Guest time jumps: output plays on behind it, then skips once 100 ms late. */
+    now = 100; wall = 30; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 20 && first_sample() == 20);
+    now = 250; wall = 40; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 20 && first_sample() == 250);
+    /* A re-simulated frame neither plays nor moves output. */
+    recomp_dsound_buffer_set_output_suppressed(true);
+    calls = output_calls;
+    now = 260; wall = 50; recomp_dsound_buffers_pump(); CHECK(output_calls == calls);
+    recomp_dsound_buffer_set_output_suppressed(false);
+    now = 270; wall = 60; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 40 && first_sample() == 260);
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* A ring plays ahead only into its last Lock. */
+    fixture(1, 1, 0);
+    handle = create();
+    for (uint16_t i = 0; i < 500; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 1000) == 0 && CALL(0x364802, handle, 0, 0, 1) == 0);
+    recomp_dsound_buffers_pump();
+    CHECK(CALL(0x3648da, handle, 0, 60, OUTPUT, OUTPUT + 4, OUTPUT + 8, OUTPUT + 12, 1) == 0);
+    CHECK(CALL(0x36363c, handle, DATA, 60, 0, 0) == 0);
+    now = 10; wall = 40; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 60 && first_sample() == 0);
+    calls = output_calls;
+    now = 20; wall = 60; recomp_dsound_buffers_pump(); CHECK(output_calls == calls);
+    CHECK(CALL(0x3648da, handle, 0, 200, OUTPUT, OUTPUT + 4, OUTPUT + 8, OUTPUT + 12, 1) == 0);
+    CHECK(CALL(0x36363c, handle, DATA + 40, 200, 0, 0) == 0);
+    now = 30; wall = 80; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 40 && first_sample() == 30);
+    /* A mute over 100 ms: output starts again at the guest's cursor, not a lap fraction away. */
+    recomp_dsound_buffer_set_output_suppressed(true);
+    now = 130; wall = 380; recomp_dsound_buffers_pump();
+    recomp_dsound_buffer_set_output_suppressed(false);
+    CHECK(CALL(0x3648da, handle, 0, 200, OUTPUT, OUTPUT + 4, OUTPUT + 8, OUTPUT + 12, 1) == 0);
+    CHECK(CALL(0x36363c, handle, DATA + 260, 200, 0, 0) == 0);
+    calls = output_calls;
+    recomp_dsound_buffers_pump(); CHECK(output_calls == calls);
+    now = 140; wall = 400; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 40 && first_sample() == 130);
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* A guest stall (a load or a wait for the other player) freezes guest time
+       while output keeps real time. The ring must feed up to its last Lock
+       instead of stopping 50 ms past the frozen cursor: otherwise the device
+       queue drains and every voice it carries is cut, which is what the
+       announcer did online at the start and end of a round. */
+    fixture(1, 1, 0);
+    handle = create();
+    for (uint16_t i = 0; i < 1000; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 2000) == 0 && CALL(0x364802, handle, 0, 0, 1) == 0);
+    recomp_dsound_buffers_pump();
+    /* The game fills 300 ms ahead of the cursor. */
+    CHECK(CALL(0x3648da, handle, 0, 600, OUTPUT, OUTPUT + 4, OUTPUT + 8, OUTPUT + 12, 1) == 0);
+    CHECK(CALL(0x36363c, handle, DATA, 600, 0, 0) == 0);
+    /* 300 ms of real time pass while guest time stays put: every 10 ms keeps
+       playing, up to the 300 ms lead bound, instead of stopping after the
+       first 50 ms. */
+    for (uint32_t i = 0; i < 30; ++i) {
+        wall += 10; recomp_dsound_buffers_pump();
+        CHECK(output_calls == i + 1u && output.bytes == 20);
+    }
+    /* Past the last Lock there is nothing left to play until the game fills again. */
+    calls = output_calls;
+    wall += 10; recomp_dsound_buffers_pump(); CHECK(output_calls == calls);
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* A fill deeper than the lead bound stops at the bound: output may run at
+       most 300 ms ahead of the guest's play cursor, so a stall that outlasts
+       it waits for the cursor instead of carrying the picture's sound a whole
+       fill ahead. */
+    fixture(1, 1, 0);
+    handle = create();
+    for (uint16_t i = 0; i < 2000; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 4000) == 0 && CALL(0x364802, handle, 0, 0, 1) == 0);
+    recomp_dsound_buffers_pump();
+    /* The game fills 600 ms ahead of the cursor, twice the bound. */
+    CHECK(CALL(0x3648da, handle, 0, 1200, OUTPUT, OUTPUT + 4, OUTPUT + 8, OUTPUT + 12, 1) == 0);
+    CHECK(CALL(0x36363c, handle, DATA, 1200, 0, 0) == 0);
+    for (uint32_t i = 0; i < 30; ++i) {
+        wall += 10; recomp_dsound_buffers_pump();
+        CHECK(output_calls == i + 1u && output.bytes == 20);
+    }
+    calls = output_calls;
+    wall += 10; recomp_dsound_buffers_pump(); CHECK(output_calls == calls);
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* A one-shot whose guest cursor reaches the end first still plays its tail. */
+    fixture(1, 1, 0);
+    handle = create();
+    for (uint16_t i = 0; i < 50; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 100) == 0 && CALL(0x364802, handle, 0, 0, 0) == 0);
+    recomp_dsound_buffers_pump();
+    now = 20; wall = 20; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 40 && first_sample() == 0);
+    now = 60; wall = 30; recomp_dsound_buffers_pump();
+    CHECK(CALL(0x364882, handle, OUTPUT) == 0 && read32(OUTPUT) == 0); /* the guest hears it as over */
+    CHECK(output.bytes == 20 && first_sample() == 20);
+    wall = 60; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 40 && first_sample() == 30);
+    calls = output_calls;
+    wall = 80; recomp_dsound_buffers_pump(); CHECK(output_calls == calls);
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* A one-shot the guest finished first still plays its last span. */
+    fixture(1, 1, 0);
+    handle = create();
+    for (uint16_t i = 0; i < 100; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 200) == 0 && CALL(0x364802, handle, 0, 0, 0) == 0);
+    recomp_dsound_buffers_pump();
+    now = 10; wall = 10; recomp_dsound_buffers_pump();
+    now = 100; wall = 20; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 20 && first_sample() == 10);
+    CHECK(CALL(0x364882, handle, OUTPUT) == 0 && read32(OUTPUT) == 0);
+    wall = 110; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 160 && first_sample() == 20);
+    calls = output_calls;
+    wall = 130; recomp_dsound_buffers_pump(); CHECK(output_calls == calls);
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* After a mute over 100 ms a ring resumes at the guest's cursor. */
+    fixture(1, 1, 0);
+    handle = create();
+    for (uint16_t i = 0; i < 500; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 1000) == 0 && CALL(0x364802, handle, 0, 0, 1) == 0);
+    recomp_dsound_buffers_pump();
+    CHECK(CALL(0x3648da, handle, 0, 600, OUTPUT, OUTPUT + 4, OUTPUT + 8, OUTPUT + 12, 1) == 0);
+    CHECK(CALL(0x36363c, handle, DATA, 600, 0, 0) == 0);
+    recomp_dsound_buffer_set_output_suppressed(true);
+    now = 100; wall = 100; recomp_dsound_buffers_pump();
+    recomp_dsound_buffer_set_output_suppressed(false);
+    calls = output_calls;
+    now = 150; wall = 200; recomp_dsound_buffers_pump(); CHECK(output_calls == calls);
+    now = 160; wall = 210; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 20 && first_sample() == 150);
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* CRI's announcer ring: the game refills it to within a frame of the
+       cursor every frame, and guest time steps up to two frames ahead of real
+       time. Output moves past the cursor once, then plays on without the
+       repeated skips that cut each line online. */
+    fixture(1, 1, 0);
+    handle = create();
+    for (uint16_t i = 0; i < 500; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 1000) == 0 && CALL(0x364802, handle, 0, 0, 1) == 0);
+    recomp_dsound_buffers_pump();
+    uint32_t skips = 0u, played = 0u, next = UINT32_MAX;
+    for (uint32_t step = 1u; step <= 60u; ++step) {
+        wall = step * 10u;
+        now = (wall / 17u + 2u) * 17u;
+        calls = output_calls;
+        recomp_dsound_buffers_pump();
+        if (output_calls != calls) {
+            if (next != UINT32_MAX && first_sample() != next) ++skips;
+            next = (first_sample() + output.bytes / 2u) % 500u;
+            played += output.bytes;
+        }
+        /* The game's refill: 450 ms ahead of its cursor, the ring less a frame. */
+        CHECK(CALL(0x3648da, handle, 0, 900, OUTPUT, OUTPUT + 4, OUTPUT + 8, OUTPUT + 12, 1) == 0);
+        CHECK(CALL(0x36363c, handle, DATA, 900, 0, 0) == 0);
+    }
+    CHECK(skips <= 1u && played >= 1000u);
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* CRI fills the ring before Play. Output then starts three frames past
+       the cursor and never trails it, so the line is not cut once the ring is full. */
+    fixture(1, 1, 0);
+    handle = create();
+    for (uint16_t i = 0; i < 500; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 1000) == 0);
+    CHECK(CALL(0x3648da, handle, 0, 200, OUTPUT, OUTPUT + 4, OUTPUT + 8, OUTPUT + 12, 1) == 0);
+    CHECK(CALL(0x36363c, handle, DATA, 200, 0, 0) == 0);
+    CHECK(CALL(0x364802, handle, 0, 0, 1) == 0);
+    recomp_dsound_buffers_pump();
+    skips = 0u; played = 0u; next = UINT32_MAX;
+    uint32_t first = UINT32_MAX;
+    for (uint32_t step = 1u; step <= 60u; ++step) {
+        wall = step * 10u;
+        now = (wall / 17u + 2u) * 17u;
+        calls = output_calls;
+        recomp_dsound_buffers_pump();
+        if (output_calls != calls) {
+            if (first == UINT32_MAX) first = (uint32_t)first_sample();
+            if (next != UINT32_MAX && first_sample() != next) ++skips;
+            next = (first_sample() + output.bytes / 2u) % 500u;
+            played += output.bytes;
+        }
+        CHECK(CALL(0x3648da, handle, 0, 900, OUTPUT, OUTPUT + 4, OUTPUT + 8, OUTPUT + 12, 1) == 0);
+        CHECK(CALL(0x36363c, handle, DATA, 900, 0, 0) == 0);
+    }
+    CHECK(first == 50u && skips == 0u && played >= 1000u); /* 50 ms in, then no skip */
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* A short prefill (< 50 ms) caps the start offset to what was written, and
+       replacing the buffer's DATA clears the old prefill state. */
+    fixture(1, 1, 0);
+    handle = create();
+    for (uint16_t i = 0; i < 500; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 1000) == 0);
+    CHECK(CALL(0x3648da, handle, 0, 40, OUTPUT, OUTPUT + 4, OUTPUT + 8, OUTPUT + 12, 1) == 0);
+    CHECK(CALL(0x36363c, handle, DATA, 40, 0, 0) == 0); /* 20 ms prefilled */
+    CHECK(CALL(0x364802, handle, 0, 0, 1) == 0);
+    recomp_dsound_buffers_pump();
+    wall = 10u; now = 17u;
+    calls = output_calls;
+    recomp_dsound_buffers_pump();
+    CHECK(output_calls != calls && first_sample() == 20u);
+    CHECK(CALL(0x365793, handle, DATA + 1024u, 1000) == 0); /* new DATA clears prefill */
+    for (uint16_t i = 0; i < 500; ++i) write16(DATA + 1024u + i * 2u, i);
+    CHECK(CALL(0x364802, handle, 0, 0, 1) == 0);
+    recomp_dsound_buffers_pump();
+    wall = 20u; now = 34u;
+    calls = output_calls;
+    recomp_dsound_buffers_pump();
+    CHECK(output_calls != calls && first_sample() == 0u);
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* A short timed ring (200 ms, half filled) plays smoothly while slightly
+       behind the guest cursor without wrapping into the ahead zone. */
+    fixture(1, 1, 0);
+    handle = create();
+    for (uint16_t i = 0; i < 200; ++i) write16(DATA + i * 2u, i); /* 200 ms at 1000 Hz */
+    CHECK(CALL(0x365793, handle, DATA, 400) == 0 && CALL(0x364802, handle, 0, 0, 1) == 0);
+    recomp_dsound_buffers_pump();
+    CHECK(CALL(0x3648da, handle, 0, 200, OUTPUT, OUTPUT + 4, OUTPUT + 8, OUTPUT + 12, 1) == 0);
+    CHECK(CALL(0x36363c, handle, DATA, 200, 0, 0) == 0);
+    /* Guest advances 40 ms while host wall advances 20 ms (heard is 40 ms behind guest). */
+    now = 40; wall = 20; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 40 && first_sample() == 0);
+    /* Another 20 ms of wall time keeps playing from sample 20 without dropping room. */
+    now = 60; wall = 40; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 40 && first_sample() == 20);
+    CHECK(CALL(0x363641, handle) == 0);
+    recomp_dsound_buffer_set_frame_clock(false);
+}
+
+/* Resuming after hidden rerun frames reconciles host voices: one whose
+   generation or identity diverged from what host output last heard drops its
+   stale PCM; an unchanged one keeps playing. */
+static void test_rollback_voice_reconcile(void)
+{
+    uint8_t *saved = malloc(recomp_dsound_buffer_state_size());
+    CHECK(saved);
+
+    /* A predicted one-shot rolled back to before its Play: its host PCM is reset, and nothing more plays. */
+    fixture(1, 1, 0);
+    recomp_dsound_buffer_set_frame_clock(true);
+    uint32_t handle = create();
+    for (uint16_t i = 0; i < 200; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 400) == 0);
+    recomp_dsound_buffer_state_save(saved);
+    CHECK(CALL(0x364802, handle, 0, 0, 0) == 0);
+    now = 0; wall = 0; recomp_dsound_buffers_pump();
+    now = 10; wall = 20; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 40 && first_sample() == 0);
+    uint32_t before = resets;
+    recomp_dsound_buffer_set_output_suppressed(true);
+    recomp_dsound_buffer_state_restore(saved);
+    route_channels = 0u;
+    recomp_dsound_buffer_set_output_suppressed(false);
+    CHECK(resets == before + 1u && route_channels == 1u);
+    uint32_t calls = output_calls;
+    now = 30; wall = 40; recomp_dsound_buffers_pump(); CHECK(output_calls == calls);
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* A one-shot rewound to the same generation is not reset and plays on from where it was heard. */
+    fixture(1, 1, 0);
+    recomp_dsound_buffer_set_frame_clock(true);
+    handle = create();
+    for (uint16_t i = 0; i < 200; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 400) == 0 && CALL(0x364802, handle, 0, 0, 0) == 0);
+    now = 0; wall = 0; recomp_dsound_buffers_pump();
+    now = 10; wall = 20; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 40);
+    recomp_dsound_buffer_state_save(saved);
+    before = resets;
+    recomp_dsound_buffer_set_output_suppressed(true);
+    recomp_dsound_buffer_state_restore(saved);
+    route_channels = 0u;
+    recomp_dsound_buffer_set_output_suppressed(false);
+    CHECK(resets == before && route_channels == 1u);
+    now = 20; wall = 30; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 20 && first_sample() == 20);
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* A one-shot stopped, then restarted by a rerun hidden frame: the stale host
+       PCM is reset on resume, and the restarted sound plays from its start. */
+    fixture(1, 1, 0);
+    recomp_dsound_buffer_set_frame_clock(true);
+    handle = create();
+    for (uint16_t i = 0; i < 200; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 400) == 0 && CALL(0x364802, handle, 0, 0, 0) == 0);
+    now = 0; wall = 0; recomp_dsound_buffers_pump();
+    now = 10; wall = 20; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 40);
+    CHECK(CALL(0x364826, handle) == 0);
+    recomp_dsound_buffer_state_save(saved);
+    before = resets;
+    recomp_dsound_buffer_set_output_suppressed(true);
+    recomp_dsound_buffer_state_restore(saved);
+    CHECK(CALL(0x364802, handle, 0, 0, 2) == 0 && resets == before);
+    route_channels = 0u;
+    recomp_dsound_buffer_set_output_suppressed(false);
+    CHECK(resets == before + 1u && route_channels == 1u);
+    calls = output_calls;
+    now = 10; wall = 30; recomp_dsound_buffers_pump(); CHECK(output_calls == calls);
+    now = 20; wall = 40; recomp_dsound_buffers_pump();
+    CHECK(output_calls == calls + 1u && output.bytes == 20 && first_sample() == 0);
+    CHECK(CALL(0x363641, handle) == 0);
+
+    /* A predicted Play rolled back and replaced by a new Play during hidden
+       frames reaches the same generation number, yet hidden_reset still flushes
+       the stale predicted host PCM on resume. */
+    fixture(1, 1, 0);
+    recomp_dsound_buffer_set_frame_clock(true);
+    handle = create();
+    for (uint16_t i = 0; i < 200; ++i) write16(DATA + i * 2u, i);
+    CHECK(CALL(0x365793, handle, DATA, 400) == 0);
+    recomp_dsound_buffer_state_save(saved);
+    CHECK(CALL(0x364802, handle, 0, 0, 0) == 0);
+    now = 0; wall = 0; recomp_dsound_buffers_pump();
+    now = 10; wall = 20; recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 40 && first_sample() == 0);
+    before = resets;
+    recomp_dsound_buffer_set_output_suppressed(true);
+    recomp_dsound_buffer_state_restore(saved);
+    for (uint16_t i = 0; i < 200; ++i) write16(DATA + i * 2u, (uint16_t)(1000u + i));
+    CHECK(CALL(0x364802, handle, 0, 0, 0) == 0 && resets == before);
+    route_channels = 0u;
+    recomp_dsound_buffer_set_output_suppressed(false);
+    CHECK(resets == before + 1u && route_channels == 1u);
+    calls = output_calls;
+    now = 10; wall = 30; recomp_dsound_buffers_pump(); CHECK(output_calls == calls);
+    now = 20; wall = 40; recomp_dsound_buffers_pump();
+    CHECK(output_calls == calls + 1u && output.bytes == 20 && first_sample() == 1000);
+    CHECK(CALL(0x363641, handle) == 0);
+    recomp_dsound_buffer_set_frame_clock(false);
+    free(saved);
+}
+
 int main(void)
 {
     test_pcm_and_headroom(); test_ownership_and_lock(); test_clock_and_loop();
     test_adpcm(); test_validation_and_guards(); test_capacity_and_owner(); test_3d();
-    test_hidden_frames();
+    test_hidden_frames(); test_real_clock_output(); test_rollback_voice_reconcile();
     recomp_dsound_buffers_reset(); CHECK(allocated == freed);
     puts("PASS 5849 buffer RAM layout, PCM/ADPCM output, headroom, clocks, locks, aliases, ownership, 3D voices and guards");
     return 0;

@@ -44,7 +44,7 @@ bool recomp_perf_overlay_shown(void)
     return shown_now;
 }
 
-void recomp_perf_overlay(const RecompD3dPresenterTarget *target)
+void recomp_perf_overlay(const RecompD3dPresenterTarget *target, unsigned output_fps)
 {
     static RecompPerfMeter meter;
     static bool configured;
@@ -64,6 +64,11 @@ void recomp_perf_overlay(const RecompD3dPresenterTarget *target)
     const char *line = recomp_perf_meter_frame(&meter, (double)SDL_GetTicksNS() / 1e6,
         recomp_input_host_key(RECOMP_INPUT_HOST_KEY_F3));
     if (line == NULL) return;
+    char combined[80];
+    if (output_fps > 0u) {
+        snprintf(combined, sizeof combined, "%u OUT  %s", output_fps, line);
+        line = combined;
+    }
     recomp_overlay_rect(4.0f, 4.0f, recomp_overlay_text_width(line, 2.0f) + 12.0f, 26.0f, 0xb0000000u);
     recomp_overlay_text(10.0f, 10.0f, 2.0f, 0xffffffffu, line);
     recomp_overlay_submit(target, recomp_overlay_display_aspect());

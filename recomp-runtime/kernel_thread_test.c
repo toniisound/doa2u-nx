@@ -2,6 +2,7 @@
 #include "xbox_memory_layout.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -27,7 +28,7 @@ static int expect_u32(const char *field, uint32_t actual, uint32_t expected)
 
 static void prepare_stack(uint8_t *memory, uint32_t priority, int has_priority)
 {
-    uint32_t *stack = (uint32_t *)(memory + TEST_ENTRY_ESP - TEST_MEMORY_BASE);
+    uint32_t *stack = (uint32_t *)(memory + (TEST_ENTRY_ESP - TEST_MEMORY_BASE));
 
     stack[0] = 0x0010abcdu;
     stack[1] = TEST_THREAD;
@@ -58,7 +59,7 @@ static RecompFunction apc_lookup(uint32_t address)
 /* An I/O APC queued by NtReadFile runs at the next alertable wait, once. */
 static int test_user_apc(uint8_t *memory)
 {
-    uint32_t *stack = (uint32_t *)(memory + TEST_ENTRY_ESP - TEST_MEMORY_BASE);
+    uint32_t *stack = (uint32_t *)(memory + (TEST_ENTRY_ESP - TEST_MEMORY_BASE));
     RecompFunction delay = recomp_kernel_thread(99u);
     int passed = 1;
 
@@ -80,6 +81,40 @@ static int test_user_apc(uint8_t *memory)
     passed &= expect_u32("apc context", apc_seen[0], 0x11u);
     passed &= expect_u32("apc status block", apc_seen[1], 0x22u);
     recomp_runtime_set_lookup(NULL);
+    return passed;
+}
+
+/* The snapshot packs the used slots, so blocks that start as different junk must
+   still compare equal, and a restore must undo what changed after the save. */
+static int test_state_round_trip(uint8_t *memory, RecompFunction query, RecompFunction set)
+{
+    const size_t size = recomp_kernel_thread_state_size();
+    uint8_t *first = malloc(size), *second = malloc(size);
+    int passed = expect_u32("thread state buffers", first != NULL && second != NULL, 1u);
+    if (!passed) goto done;
+    memset(first, 0xaa, size);
+    memset(second, 0x55, size);
+    prepare_stack(memory, 7u, 1);
+    set();
+    recomp_kernel_thread_state_save(first);
+    passed &= expect_u32("thread state restorable", recomp_kernel_thread_state_restorable(first), 1u);
+    prepare_stack(memory, 9u, 1);
+    set();
+    recomp_kernel_thread_state_restore(first);
+    recomp_kernel_thread_state_save(second);
+    passed &= expect_u32("thread state equal after restore",
+        recomp_kernel_thread_state_equal(first, second, size), 1u);
+    prepare_stack(memory, 0u, 0);
+    query();
+    passed &= expect_u32("thread priority restored", recomp_runtime.registers.eax, 7u);
+    prepare_stack(memory, 3u, 1);
+    set();
+    recomp_kernel_thread_state_save(second);
+    passed &= expect_u32("thread state differs after a change",
+        recomp_kernel_thread_state_equal(first, second, size), 0u);
+done:
+    free(first);
+    free(second);
     return passed;
 }
 
@@ -111,14 +146,14 @@ int recomp_kernel_thread_test(void)
     }
 
     prepare_stack(memory, 0u, 0);
-    memcpy(stack_before, memory + TEST_ENTRY_ESP - TEST_MEMORY_BASE, 8u);
+    memcpy(stack_before, memory + (TEST_ENTRY_ESP - TEST_MEMORY_BASE), 8u);
     query();
     passed &= expect_u32("initial priority", recomp_runtime.registers.eax, 0u);
     passed &= expect_u32(
         "query ESP", recomp_runtime.registers.esp, TEST_ENTRY_ESP + 8u);
     passed &= expect_u32(
         "query preserves stack",
-        memcmp(stack_before, memory + TEST_ENTRY_ESP - TEST_MEMORY_BASE, 8u),
+        memcmp(stack_before, memory + (TEST_ENTRY_ESP - TEST_MEMORY_BASE), 8u),
         0u);
 
     prepare_stack(memory, 5u, 1);
@@ -141,5 +176,6 @@ int recomp_kernel_thread_test(void)
         "negative query priority", recomp_runtime.registers.eax, 0xfffffffdu);
 
     passed &= test_user_apc(memory);
+    passed &= test_state_round_trip(memory, query, set);
     return passed;
 }

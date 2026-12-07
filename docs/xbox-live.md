@@ -1,0 +1,243 @@
+# Xbox Live
+
+Status: the game's own Xbox Live pages run on the PC port against the
+project's matchmaker, and Live fights run on the rollback netcode. Two
+scripted runners on one machine have logged on, found each other with Quick
+Match, met in the game's lobby and played three Team Battle matches without
+a desync. The matchmaker pairs lobby members with each other, which the
+game's own spectating needs: a spectator subscribes to one fighter's state
+stream, and a match whose two fighters both joined a host who is not
+fighting needs the same path. Friends, invites, rankings and two machines
+across the internet have only run in unit tests. Voice chat is not
+supported.
+
+## Turning it on
+
+Live is on unless the runner starts with `RECOMP_LIVE=0`. Off, the Live pages
+report no account, as before. A Loopback test session (`RECOMP_ROLLBACK=loopback`)
+or a synctest (`RECOMP_SYNCTEST`) keeps Live off.
+
+- **Matchmaker.** Live uses the built-in matchmaker.
+  `RECOMP_LIVE_SERVER=host:port` (or just `host`) overrides it.
+- **Identity.** The first start writes a random 32-byte secret to
+  `.recomp-storage/live-identity.bin`. The account's XUID, the proof that
+  registers it and the key that answers the matchmaker's challenge at every
+  logon all come from it ([Accounts](matchmaking.md#accounts)), so copying
+  the file moves the account and losing it loses the account. Anyone who
+  reads the file can log on as the account. `RECOMP_LIVE_IDENTITY=<file>` uses
+  another file, which is how two runners on one machine get two accounts.
+  Keep the identity file, and any `RECOMP_LIVE_IDENTITY` file, out of shared or synced
+  folders and bug reports. The runner creates a new one readable by the
+  player alone (0600) on Linux and macOS; on Windows the file takes its
+  folder's permissions. It never changes the permissions of a file that is
+  already there.
+- **Known servers.** After the first logon on a matchmaker, the runner adds
+  its `host:port` as a line to `live-identity.bin.servers.txt` beside the
+  identity file (the identity file's name and `.servers.txt`), and never
+  sends that server the proof again. Keep the list with the identity file
+  when you move the account. If a matchmaker lost its accounts, the logon
+  fails and stderr names the line to remove from that file to register
+  again; that registration sends the proof once more. A list that is there
+  but cannot be read counts as naming every server, so a matchmaker that
+  says "no account" is refused the same way until the file can be read.
+- **What the server sees.** Nothing goes out until the game's first Live
+  request. A logon sends the player's IP address and port, XUID, build
+  digest and profile name (the gamertag). Any player who joins a host, or
+  CONNECTs to it, gets the host's IP address and port, as on the Xbox.
+
+## Online and offline
+
+The run switches itself at the player's logon. Booting starts offline: the
+game's offline pages play with the player's mods, a free-running clock and
+ordinary disc reads. The account page's `XOnlineLogon` (bound as
+`live_logon`) switches to online mode at the next presented frame. Leaving
+DOA ONLINE ends `online_logoff` (`0x2a4010`) with
+`XOnlineTaskClose(g_online_logon_task)`, whose binding `live_task_close`
+switches back and calls `backend->logoff()` (`live_xonline_cleanup` calls it
+too); a failed logon the game then closes counts as leaving.
+
+Online, what the rollback fights need is on: guest time is locked to the
+frame, disc reads are synchronous and DirectSound buffers follow the same
+frame clock. The free camera, random CPU costumes and the Dynamic KO replay
+stay off, since they change one game's memory or timing. The fight HUD, the
+hit voices and the netplay stats readout are not forced off: each player's PC
+SETTINGS row decides, online too, because none of them writes guest memory the
+desync check hashes, and the voices and the readout are host output only.
+Leaving puts the rest back, honouring the player's settings.
+
+A Loopback (`RECOMP_ROLLBACK=loopback`) or synctest run stays online for the
+whole run.
+
+## How it fits
+
+The game links Microsoft's XOnline and XNet libraries statically. The port
+replaces them at the API boundary, like the D3D8 and DirectSound adapters:
+
+- `recomp-runtime/live_xapi.c` (with stat/leaderboard marshaling in
+  `recomp-runtime/live_xapi_stats.c`) binds the guest's XOnline and XNet entry
+  points (`recomp_live_lookup`, reached from `recomp_lookup_manual`). It
+  writes the records the game reads (logon users, search results, friends,
+  stats, QoS) and runs the game's asynchronous tasks. A stored stat the service
+  has no value for is written back with type 0, which the game reads as no data
+  (the score, -2, reads as an INT64 0 instead)
+  ([matchmaking](matchmaking.md#friends-invites-mutes-and-rankings)).
+- `recomp-runtime/live_backend.h` is the service those calls use. The
+  matchmaker client (`live_client.c`) implements it for play;
+  `live_backend_local.c` implements it in memory for tests.
+- `recomp-runtime/live_client.c` speaks the matchmaker's Live packets,
+  kinds 12 and up ([matchmaking](matchmaking.md#xbox-live)). CONNECT repeats
+  with the same request id about once a second, for up to a minute, until a
+  checked packet from the other player arrives. Each repeat has the
+  matchmaker send both LPEERs again, so a lost packet on either side does not
+  hang a join. A host learns the joiner from that LPEER and answers with one
+  CONNECT of its own, as it does for a new pairing with a known player (a
+  rematch after the old pairing lapsed); the matchmaker grants each side the
+  other's stats only after both asked.
+- `recomp-runtime/live_transport.c` owns one UDP socket for the matchmaker,
+  the game's own datagrams and the rollback session. Each pairing's LPEER
+  carries a random pair token, which both players' punches repeat, so a past
+  partner cannot move a path or end a session. A punch is its own datagram
+  kind and never reaches the game, whatever its token. Two players punch through to
+  each other and fall back to the matchmaker's relay after 1.5 s (while
+  continuing slow direct punches every 2 s for up to 30 s unless `--relay-only`
+  was forced, upgrading seamlessly to direct P2P if a checked punch arrives
+  later). The relay carries
+  the largest rollback packet (1,185 bytes); a larger game datagram on the
+  relay fails with `WSAEMSGSIZE`. When the game has sent to a player and
+  heard nothing checked back for 10 s, the transport asks the matchmaker for
+  that player again, so a host whose game restarted elsewhere is found anew;
+  a quiet player the game is not sending to is left alone. An introduction
+  the game did not ask for never takes the slot of a player heard in the
+  last 10 s. The same socket carries the QoS probes: `XNetQosLookup` starts
+  a request per guest handle, and the transport sends five small `D2GD`
+  probes on the peer's own route (direct or relay). The other runner answers
+  them without passing them to its game, so the minimum and median round
+  trip and the sent/received counts are measured on the path a fight would
+  use. A peer that does not answer (an older runner, or one still opening
+  its path) keeps the shipped 50 ms, as does a search result; a peer
+  forgotten mid-request is the console's no-reply entry. Probes are at most one per 100 ms and are not
+  sent while a rollback session is bound.
+- The guest's `recvfrom` passes only datagrams shaped as the game's own
+  senders build them (`recomp_live_game_datagram_ok` in
+  `recomp-runtime/live_game_datagram.c`): each type's exact
+  length, at most 8 players in a list, names that end inside their fields,
+  type 15's handler index below 12, and the lockstep start's frames and delay
+  in the host's own ranges. The game's handlers trust these fields as Xbox
+  Live's signed consoles were trusted, so any other datagram is dropped.
+  The first drop of each type prints one `dropped a malformed` line. The
+  game's own empty type-15 replies (not chosen yet, handlers 0-3; not ready,
+  handler 5), which it resends every second, are dropped without one
+  (`recomp_live_game_datagram_expected_drop`).
+
+## Fights
+
+`recomp-runtime/live_fight.c` hooks the game's Live fight. The game's
+first-round start (`battle_online_round_start`) runs as on the Xbox,
+including its ready handshake. The rollback session starts on the first
+frame after it returns, in `RollbackMode::Live`
+(`recomp-runtime/netplay_session.cpp`), and replaces the game's delay-based
+lockstep for the rest of the match. The game's lockstep stop rides a pad
+bit so both sides end the session on the same frame. The desync check
+hashes fight state only, since the Live pages around the fight differ per
+side. It also leaves out what each player's own widescreen and 5.1 choices
+shape inside the fight block (the camera's framing, field of view and
+matrices, which the 16:9 camera sets differently, and the music track), so
+players with different settings can fight each other. A desync, a timeout, a
+failed rewind or a save on a mispredicted frame ends the session without
+stopping the runner, and the other runner is told so it ends its session too.
+After a timeout, both games are told that a player left; when a runner quits,
+the game left behind is told (type 6 player left with the opponent's XUID when
+the opponent is in the session table and is a non-host client or this runner is
+the host, and type 17 host closed session on a client whose host left or whose
+opponent is missing from the table). After a desync, a failed rewind or a
+mispredicted save on either side, both players stay connected and both games'
+own lockstep carries the match on. A 0.6.0 or older runner does not understand
+that message, so it waits out the timeout and leaves; when such a runner finds
+the desync itself, it still sends the old goodbye, and the game is told that a
+player left. A fight waits 15 s for a silent opponent before it ends.
+Start opens the game's own online pause menu on the side whose player pressed
+it. Its pause poll reads the active guest port (`g_frontend_active_pad`,
+usually port 0), each console's own controller, and the opponent's pad sits on
+the spare port (`1` when active is `0`, else `0`); the fight keeps running
+behind the menu. Rumble drives only the local controller too, and detached
+friend or invite mutations are suppressed during hidden rollback reruns so an
+open Friends or Players overlay never duplicates backend requests. A profile
+save cannot be taken back, so the fight
+runs in lockstep (window 0) while a Live page that writes the profile is open
+over it: ONLINE OPTIONS' voice settings and volume settings pages (the
+friends and recent players pages write nothing, and keep the rollback window).
+Backing out of voice settings saves on the frame the page starts leaving, while
+it is still open, so the write lands on a frame whose pads are confirmed. A
+save the game writes mid-fight still waits for the other player's input; if
+that input proves a frame before the save mispredicted, the session ends as
+`rollback:save-mispredicted` and, like a failed rewind, hands the fight back
+to the game's own Live code without stopping the runner (the other player gets
+a non-leaving session-ended notice). Only a Loopback test run stops the runner
+on it. See [rollback netcode](rollback-netcode.md) for how the
+game's own lockstep works.
+
+## Limits
+
+- No voice: the voice engine's stream creation fails and the game carries on.
+- Lobby spectating ran on one machine only: three and then four runners
+  against a local matchmaker, with the session-membership rule. With three,
+  the third watched the other two's match with the live stage, both fighters
+  and the round timer; with four, both spectators did, one streaming from each
+  fighter. Two machines have not run. The built-in matchmaker must be
+  redeployed for the rule to apply.
+- QoS measures a paired peer's round trip and loss with the probes above, so
+  the session bars and the lockstep delay follow the real path. The result's
+  sent and received probe counts carry the loss, but the game reads only the
+  median and the flags. An old runner that ignores probes keeps the shipped
+  50 ms. A search result has no route and the matchmaker carries no
+  search-time QoS, so it also shows the shipped 50 ms (three bars) until the
+  matchmaker forwards a ping to a listed host
+  ([matchmaking](matchmaking.md#not-done-yet)). The
+  game turns the median into its own delay batches and clamps them to 2..7:
+  50 ms gives the shipped 3, 20 ms gives 2, and 167 ms or more gives 7, so a
+  measurement never needs another clamp here. Rollback replaces the fight's
+  lockstep, and no probe is sent while it runs, so the measured delay only
+  paces the menus around a fight.
+- Stat writes for an opponent are not tied to a played match: the client
+  CONNECTs back to anyone the matchmaker introduces, so whoever CONNECTs to a
+  host may write that host's stats for six hours. Each player writes their own
+  stats anyway, so the rankings trust the clients. A board ranks by the score
+  stat the game writes on it (-2), and a player with no row on a board reads
+  as no data; feedback counts each sender once per target and type in the
+  matchmaker's store ([matchmaking](matchmaking.md#friends-invites-mutes-and-rankings)).
+
+## Log
+
+With Live on, the runner's log carries `recomp live:` lines that place a
+stuck online page:
+
+- `screen:` whenever the game mode, the frontend scene, the Live page on top
+  of the page stack (named after its update function in `g_live_page_table`),
+  the session's player count, the match role or the lockstep flags change
+  (`netplay_session.cpp` reads the state via `game_state.c`).
+- Each logon, session, search, friends, mutelist, feedback and stats task when
+  it starts, finishes or fails, and when the game closes one unfinished; each
+  friend or invite operation's result (`live_xapi.c`).
+- Each peer the matchmaker introduces or moves, and each one forgotten. Every
+  10 s, each peer's game datagrams by type, both ways, with its path and when
+  it was last heard; once when a peer has gone quiet, except the opponent of a
+  rollback fight, whose silence the session reports itself (`live_transport.c`).
+
+They include virtual peer addresses and task names, but no gamertags;
+connection errors may include the configured matchmaker hostname or IP address.
+
+## Testing
+
+The Live unit tests are the ctest entries `recomp-runtime-live-xapi`,
+`-live-transport`, `-live-identity`, `-live-client`, `-live-fight`,
+`-netplay-session` and `-game-state`, and
+`tools/test_matchmaker.py`. The client test and the
+Python test share the byte transcript in `tools/live_vectors.json`.
+
+Two runners on one machine need a local matchmaker and two play folders,
+each with its own saves:
+
+    python tools/matchmaker.py --address 127.0.0.1 --port 47790 --store live-store.json
+
+Start each runner with `RECOMP_LIVE_SERVER=127.0.0.1:47790` and its own
+`RECOMP_LIVE_IDENTITY`; Live is on by default.

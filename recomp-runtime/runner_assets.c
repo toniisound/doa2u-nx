@@ -19,10 +19,11 @@ enum {
     SPRITE_TEXTURE = 0x000aa9b0u,
     SPRITE_DEFS = 0x00686698u,     /* per group: 12-byte rectangles */
     SPRITE_TEXTURES = 0x0067ce78u, /* per group: texture, palette */
-    TEXTS = 64,
+    TEXTS = 256,                   /* every module's host messages; PC SETTINGS alone holds ~90 */
 };
 
 static uint32_t cursor = XBOX_RUNNER_ASSET_BASE;
+static uint32_t sprite_headers; /* packed 40-byte sprite descriptors, avoiding per-sprite page padding */
 /* Each slot's rectangle, followed by its texture entry and texture header. */
 static struct { uint32_t rectangle, pixels, width, height; } sprites[RECOMP_RUNNER_SPRITE_SLOTS];
 static struct { uint32_t number, text[6]; } texts[TEXTS];
@@ -34,6 +35,7 @@ void recomp_runner_assets_reset(void)
     for (uint32_t offset = 0u; offset < XBOX_RUNNER_ASSET_SIZE; offset += 0x1000u)
         memset(recomp_memory(XBOX_RUNNER_ASSET_BASE + offset, 0x1000u), 0, 0x1000u);
     cursor = XBOX_RUNNER_ASSET_BASE;
+    sprite_headers = 0u;
     memset(sprites, 0, sizeof sprites);
     memset(texts, 0, sizeof texts);
     text_count = 0u;
@@ -65,7 +67,10 @@ uint32_t recomp_runner_palette(uint32_t *colours)
 void recomp_runner_sprite(unsigned slot, unsigned log_width, unsigned log_height, uint32_t palette)
 {
     if (slot >= RECOMP_RUNNER_SPRITE_SLOTS) return;
-    const uint32_t rectangle = recomp_runner_alloc(12u + 8u + 20u, 4u), entry = rectangle + 12u,
+    enum { DESCRIPTOR_BYTES = 12u + 8u + 20u };
+    if (sprite_headers == 0u)
+        sprite_headers = recomp_runner_alloc(RECOMP_RUNNER_SPRITE_SLOTS * DESCRIPTOR_BYTES, 4u);
+    const uint32_t rectangle = sprite_headers + slot * DESCRIPTOR_BYTES, entry = rectangle + 12u,
                    texture = entry + 8u;
     const uint32_t width = 1u << log_width, height = 1u << log_height;
     const uint32_t pixels = recomp_runner_alloc(width * height, 0x1000u);
@@ -106,6 +111,11 @@ void recomp_runner_sprite_pixels(unsigned slot, const uint8_t *pixels)
             *recomp_memory(sprites[slot].pixels + recomp_d3d_texture_swizzle_offset(x, y, mask_x, mask_y), 1u) =
                 pixels[y * width + x];
     recomp_d3d8_invalidate_textures(sprites[slot].pixels, width * height);
+}
+
+uint32_t recomp_runner_sprite_texels(unsigned slot)
+{
+    return slot < RECOMP_RUNNER_SPRITE_SLOTS && sprites[slot].rectangle != 0u ? sprites[slot].pixels : 0u;
 }
 
 bool recomp_game_sprite(uint32_t id, int height, RecompGameSprite *sprite)
@@ -162,6 +172,19 @@ void recomp_runner_text_set(uint32_t number, const recomp_utf16 *const text[6])
         for (size_t c = 0u; c <= n; ++c) *recomp_memory_u16(address + 2u * (uint32_t)c) = (uint16_t)text[l][c];
         texts[i].text[l] = address;
     }
+}
+
+void recomp_runner_text_set_address(uint32_t number, uint32_t address)
+{
+    unsigned i = 0u;
+    while (i < text_count && texts[i].number != number) ++i;
+    if (i == TEXTS) {
+        recomp_stop(2, "runner-assets:texts");
+        return;
+    }
+    if (i == text_count) ++text_count;
+    texts[i].number = number;
+    for (unsigned l = 0u; l < 6u; ++l) texts[i].text[l] = address;
 }
 
 bool recomp_runner_text_lookup(uint32_t number, unsigned language, uint32_t *text)
