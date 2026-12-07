@@ -73,6 +73,16 @@
 
 #ifdef __SWITCH__
 extern "C" void doa2u_nx_release_console(void); // nx_main.cpp
+extern "C" void doa2u_nx_save_quick_menu(const char *resolution, bool show_fps); // nx_main.cpp
+extern "C" void recomp_perf_overlay_set_shown(bool shown); // perf_overlay.c
+
+/* doa2u-nx: the quick menu (R3) is open; input_host_switch.c then holds
+   player 1's pad still for the game. */
+static std::atomic<bool> quick_menu_open{false};
+extern "C" bool doa2u_nx_quick_menu_open(void)
+{
+    return quick_menu_open.load(std::memory_order_relaxed);
+}
 #endif
 
 /* What the render thread is doing, for the Switch stall watcher (profile.cpp):
@@ -261,11 +271,17 @@ struct TextureEntry {
     GLuint texture = 0u;
 };
 
+/* How a render target's host size was chosen: the guest's own, the main
+   target's (a guest target of the back buffer's size) or the guest's times the
+   scale (a target with its own depth). The last two follow a scale change. */
+enum TargetSizing : uint8_t { kSizeGuest, kSizeMain, kSizeScaled };
+
 struct RenderTargetEntry {
     RecompD3dTextureDesc desc{};
     GLuint texture = 0u;
     uint64_t bytes = 0u;
     uint32_t host_width = 0u, host_height = 0u;
+    TargetSizing sizing = kSizeGuest;
 };
 
 struct DepthTargetEntry {
@@ -444,6 +460,15 @@ struct RecompD3dPresenter {
     bool flip_winding = false;
     bool s3tc = false;
     float scale = 1.0f;
+    /* doa2u-nx: the scale changes while running (dynamic resolution and the
+       quick menu, R3), so the scaled path is taken at every scale, 1 included. */
+    bool scaled = false;
+    uint32_t wanted_height = 0u;  // the main target's height for the next frame (0: as it is)
+    // Dynamic resolution: GPU busy time (the segments' timestamps) and frames since the last look.
+    double dynamic_busy_ms = 0.0;
+    unsigned dynamic_frames = 0u;
+    double dynamic_average = 0.0;  // busy ms a frame, a moving average at the current height
+    std::chrono::steady_clock::time_point dynamic_window{}, dynamic_change{}, dynamic_fits{};
     bool copy_mips = false;
     GLint uniform_align = 256;
 #ifdef __SWITCH__
@@ -579,9 +604,14 @@ uint32_t mainHeight(const RecompD3dPresenter *presenter)
     return static_cast<uint32_t>(presenter->config.height * presenter->scale + 0.5f);
 }
 
+bool isScaled(const RecompD3dPresenter *presenter)
+{
+    return presenter->scaled || presenter->scale != 1.0f;
+}
+
 uint32_t mainWidth(const RecompD3dPresenter *presenter)
 {
-    return presenter->scale == 1.0f
+    return !isScaled(presenter)
         ? presenter->config.width : presentClientWidth(presenter, mainHeight(presenter));
 }
 
@@ -737,7 +767,7 @@ RecompD3dPresenterError lookupDepthTarget(RecompD3dPresenter *presenter,
         return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
     }
     const bool host_main = color_width == presenter->config.width &&
-        color_height == presenter->config.height && presenter->scale != 1.0f;
+        color_height == presenter->config.height && isScaled(presenter);
     for (const DepthTargetEntry &entry : presenter->depth_targets) {
         if (entry.desc.data == desc.data && entry.desc.format_byte == desc.format_byte &&
             entry.desc.width == width && entry.desc.height == height &&
@@ -792,6 +822,7 @@ RecompD3dPresenterError bindTarget(RecompD3dPresenter *presenter,
                 return RECOMP_D3D_PRESENTER_OUT_OF_MEMORY;
             }
             RenderTargetEntry created{};
+            created.sizing = scaled ? kSizeScaled : host_main ? kSizeMain : kSizeGuest;
             created.desc = desc;
             created.bytes = bytes;
             created.host_width = host_width;
@@ -962,6 +993,16 @@ void decodeDxt(const uint8_t *source, uint32_t width, uint32_t height, uint32_t 
     }
 }
 
+/* A texture of the main target's size, with mips where draws sample it scaled. */
+GLuint createMainCopy(RecompD3dPresenter *presenter)
+{
+    uint32_t levels = 1u;
+    if (presenter->copy_mips) {
+        while ((std::max(mainWidth(presenter), mainHeight(presenter)) >> levels) != 0u) ++levels;
+    }
+    return createTexture2D(GL_RGBA8, mainWidth(presenter), mainHeight(presenter), levels);
+}
+
 /* Copies the guest back buffer into a snapshot texture of the same size. */
 void copyGuestBuffer(RecompD3dPresenter *presenter, GLuint target, bool mips = true)
 {
@@ -1000,11 +1041,7 @@ GLuint lookupBackBufferTexture(RecompD3dPresenter *presenter, const RecompD3dTex
     GLuint &copy = previous_frame ? presenter->previous_frame : presenter->back_buffer_copy;
     const bool created = copy == 0u;
     if (created) {
-        uint32_t levels = 1u;
-        if (presenter->copy_mips) {
-            while ((std::max(mainWidth(presenter), mainHeight(presenter)) >> levels) != 0u) ++levels;
-        }
-        copy = createTexture2D(GL_RGBA8, mainWidth(presenter), mainHeight(presenter), levels);
+        copy = createMainCopy(presenter);
         if (copy == 0u) return 0u;
     }
     if (previous_frame && !created) return copy;
@@ -2423,7 +2460,7 @@ RecompD3dPresenterError submitDraw(RecompD3dPresenter *presenter, const RecompD3
     default: primitive = GL_TRIANGLES; break;
     }
 
-    const bool scaled_bias = presenter->scale != 1.0f &&
+    const bool scaled_bias = isScaled(presenter) &&
         (!draw.target.offscreen || (draw.target.color.width == presenter->config.width &&
             draw.target.color.height == presenter->config.height)) &&
         draw.slope_scaled_depth_bias != 0.0f;
@@ -2801,6 +2838,248 @@ void dumpFrame(RecompD3dPresenter *presenter)
         path, width, height, presenter->present_count + 1u);
 }
 
+/* ---- Quick menu and dynamic resolution (doa2u-nx) ---------------------------- */
+
+/* The quick menu, opened and closed with player 1's R3 (it replaced the boot
+   menu): Graphics (Dynamic, or the 3D held at one of kQuickHeights) and FPS
+   (the frame counter). Up/down picks the row, left/right its value, applied at
+   once; the choices go to settings.json when it closes (nx_main.cpp). */
+constexpr uint32_t kQuickHeights[] = {720u, 648u, 576u, 504u, 432u, 360u};  // doa5u-nx's
+constexpr int kQuickResolutions = 1 + static_cast<int>(sizeof kQuickHeights / sizeof kQuickHeights[0]);
+
+/* Dynamic resolution: the main target's heights, lowest first, chosen by the
+   GPU's busy time a frame (the segments' timestamps, which leave out the time
+   the GPU waits for the CPU). Every kDynamicWindowMs the time is averaged; a
+   step down when it is over kDynamicDownMs, a step up once the next height is
+   predicted (time times the pixel ratio) to stay under kDynamicUpMs for
+   kDynamicHoldSeconds. The CPU, not the GPU, limits most scenes, so this
+   mostly holds 720 and steps down in the heaviest. */
+constexpr uint32_t kDynamicSteps[] = {360u, 432u, 504u, 576u, 648u, 720u};  // doa5u-nx's, 360 the lowest
+constexpr int kDynamicStepCount = static_cast<int>(sizeof kDynamicSteps / sizeof kDynamicSteps[0]);
+constexpr uint32_t kDynamicStart = 576u;
+constexpr double kDynamicWindowMs = 250.0;
+constexpr double kDynamicDownMs = 13.5;
+constexpr double kDynamicUpMs = 11.0;
+constexpr double kDynamicHoldSeconds = 2.0;
+
+struct QuickMenuState {
+    int row = 0;         // 0 Graphics, 1 FPS
+    int resolution = 0;  // 0 Dynamic, i + 1 kQuickHeights[i]
+    bool fps = false;
+} quick_menu;
+
+void dynamicRestart(RecompD3dPresenter *presenter)
+{
+    const auto now = std::chrono::steady_clock::now();
+    presenter->dynamic_busy_ms = 0.0;
+    presenter->dynamic_frames = 0u;
+    presenter->dynamic_average = 0.0;
+    presenter->dynamic_window = presenter->dynamic_change = presenter->dynamic_fits = now;
+}
+
+/* At creation: the saved choice, from nx_main.cpp. Without it (not the
+   Switch's launcher) the scale stays RECOMP_D3D_SCALE's, fixed. */
+void quickMenuStart(RecompD3dPresenter *presenter)
+{
+    const char *choice = std::getenv("DOA2U_NX_RESOLUTION");
+    if (choice == nullptr) return;
+    presenter->scaled = true;
+    const long height = std::strtol(choice, nullptr, 10);
+    for (int i = 0; i < kQuickResolutions - 1; ++i)
+        if (height == static_cast<long>(kQuickHeights[i])) quick_menu.resolution = i + 1;
+    const char *fps = std::getenv("RECOMP_PERF_OVERLAY");
+    quick_menu.fps = fps != nullptr && std::strcmp(fps, "0") != 0;
+    const uint32_t start = quick_menu.resolution ? kQuickHeights[quick_menu.resolution - 1] : kDynamicStart;
+    presenter->scale = static_cast<float>(start) / static_cast<float>(presenter->config.height);
+    presenter->wanted_height = start;
+    dynamicRestart(presenter);
+    std::fprintf(stderr, "[nx] resolution: %s, starting at %u lines\n",
+        quick_menu.resolution ? "fixed" : "dynamic", start);
+}
+
+void quickMenuSave()
+{
+    char resolution[16];
+    if (quick_menu.resolution) std::snprintf(resolution, sizeof resolution, "%u", kQuickHeights[quick_menu.resolution - 1]);
+    else std::snprintf(resolution, sizeof resolution, "dynamic");
+    doa2u_nx_save_quick_menu(resolution, quick_menu.fps);
+}
+
+#ifdef __SWITCH__
+/* The presenter's pad (player 1 or the handheld controls), once a frame. */
+void quickMenuInput(RecompD3dPresenter *presenter, u64 down)
+{
+    if (!presenter->scaled) return;
+    const bool open = quick_menu_open.load(std::memory_order_relaxed);
+    if (down & HidNpadButton_StickR) {
+        quick_menu_open.store(!open, std::memory_order_relaxed);
+        if (open) quickMenuSave();
+        return;
+    }
+    if (!open) return;
+    if (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) quick_menu.row = std::max(quick_menu.row - 1, 0);
+    if (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) quick_menu.row = std::min(quick_menu.row + 1, 1);
+    const int step = (down & (HidNpadButton_Left | HidNpadButton_StickLLeft)) ? -1
+        : (down & (HidNpadButton_Right | HidNpadButton_StickLRight)) ? 1 : 0;
+    if (step == 0) return;
+    if (quick_menu.row == 0) {
+        const int next = std::clamp(quick_menu.resolution + step, 0, kQuickResolutions - 1);
+        if (next == quick_menu.resolution) return;
+        quick_menu.resolution = next;
+        if (next) presenter->wanted_height = kQuickHeights[next - 1];
+        else dynamicRestart(presenter);  // from the height in use
+        std::fprintf(stderr, "[nx] quick menu: graphics %s\n",
+            next ? std::to_string(kQuickHeights[next - 1]).c_str() : "dynamic");
+    } else {
+        quick_menu.fps = !quick_menu.fps;
+        recomp_perf_overlay_set_shown(quick_menu.fps);
+    }
+}
+#endif
+
+/* Once a frame, after the present: the next frame's height while Dynamic. */
+void stepDynamicResolution(RecompD3dPresenter *presenter)
+{
+    if (!presenter->scaled || quick_menu.resolution != 0) return;
+    ++presenter->dynamic_frames;
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double, std::milli>(now - presenter->dynamic_window).count() < kDynamicWindowMs) return;
+    const double busy = presenter->dynamic_busy_ms / presenter->dynamic_frames;
+    presenter->dynamic_busy_ms = 0.0;
+    presenter->dynamic_frames = 0u;
+    presenter->dynamic_window = now;
+    const double since_change = std::chrono::duration<double>(now - presenter->dynamic_change).count();
+    // Timestamps resolve a few frames late: right after a change they are still the old height's.
+    if (since_change < 0.5) return;
+    double &average = presenter->dynamic_average;
+    average = average > 0.0 ? average * 0.7 + busy * 0.3 : busy;
+    const uint32_t current = mainHeight(presenter);
+    int step = 0;
+    while (step + 1 < kDynamicStepCount && kDynamicSteps[step + 1] <= current) ++step;
+    const auto predicted = [&](int s) {
+        const double ratio = static_cast<double>(kDynamicSteps[s]) / current;
+        return average * ratio * ratio;
+    };
+    int next = step;
+    if (average > kDynamicDownMs && step > 0 && since_change >= 1.0) {
+        next = 0;
+        for (int s = step - 1; s >= 0; --s) {
+            if (predicted(s) <= kDynamicUpMs) { next = s; break; }
+        }
+    } else if (step + 1 < kDynamicStepCount) {
+        if (predicted(step + 1) > kDynamicUpMs) presenter->dynamic_fits = now;
+        if (since_change >= kDynamicHoldSeconds &&
+            std::chrono::duration<double>(now - presenter->dynamic_fits).count() >= kDynamicHoldSeconds)
+            next = step + 1;
+    }
+    if (next == step) return;
+    std::fprintf(stderr, "[nx] dynamic resolution: %u -> %u lines (gpu %.2f ms a frame)\n",
+        current, kDynamicSteps[next], average);
+    average = predicted(next);
+    presenter->wanted_height = kDynamicSteps[next];
+    presenter->dynamic_change = presenter->dynamic_fits = now;
+}
+
+/* Copies a color texture's whole image into another, filtered to its size. */
+void blitColor(RecompD3dPresenter *presenter, GLuint from, uint32_t from_width, uint32_t from_height,
+    GLuint to, uint32_t to_width, uint32_t to_height)
+{
+    GLuint framebuffers[2] = {0u, 0u};
+    glGenFramebuffers(2, framebuffers);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffers[0]);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, from, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffers[1]);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, to, 0);
+    glBlitFramebuffer(0, 0, static_cast<GLint>(from_width), static_cast<GLint>(from_height), 0, 0,
+        static_cast<GLint>(to_width), static_cast<GLint>(to_height), GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+    glDeleteFramebuffers(2, framebuffers);
+    presenter->bound_framebuffer = UINT32_MAX;
+}
+
+/* Between frames: the main target, its snapshots and the targets sized from it
+   made again at a new height, each with its picture scaled over (a target the
+   game drew once and samples later keeps it). Depth targets sized from it go
+   and are made again on their next use: each frame clears them first. */
+void resizeMain(RecompD3dPresenter *presenter, uint32_t wanted)
+{
+    flushSegment(presenter);
+    const uint32_t old_width = mainWidth(presenter), old_height = mainHeight(presenter);
+    const float old_scale = presenter->scale;
+    presenter->scale = static_cast<float>(wanted) / static_cast<float>(presenter->config.height);
+    const uint32_t width = mainWidth(presenter), height = mainHeight(presenter);
+    const GLuint color = createTexture2D(GL_RGBA8, width, height, 1u);
+    const GLuint depth = createDepthRenderbuffer(width, height);
+    if (color == 0u || depth == 0u) {
+        if (color != 0u) glDeleteTextures(1, &color);
+        if (depth != 0u) glDeleteRenderbuffers(1, &depth);
+        presenter->scale = old_scale;
+        presenter->wanted_height = 0u;
+        std::fprintf(stderr, "[nx] resolution: %u lines could not be made; staying at %u\n", wanted, old_height);
+        return;
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xffu);
+    presenter->applied_valid = false;
+
+    blitColor(presenter, presenter->main_color, old_width, old_height, color, width, height);
+    retireTexture(presenter, presenter->main_color);
+    presenter->main_color = color;
+    forgetFramebuffers(presenter, 0u, presenter->main_depth);
+    glDeleteRenderbuffers(1, &presenter->main_depth);
+    presenter->main_depth = depth;
+    bindFramebuffer(presenter, color, depth);
+    glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
+
+    retireTexture(presenter, presenter->back_buffer_copy);  // made again when next sampled
+    if (presenter->previous_frame != 0u) {
+        const GLuint previous = createMainCopy(presenter);
+        if (previous != 0u) {
+            blitColor(presenter, presenter->previous_frame, old_width, old_height, previous, width, height);
+            if (presenter->copy_mips) {
+                glBindTexture(GL_TEXTURE_2D, previous);
+                glGenerateMipmap(GL_TEXTURE_2D);
+            }
+        }
+        retireTexture(presenter, presenter->previous_frame);
+        presenter->previous_frame = previous;
+    }
+    unsigned colors = 0u, depths = 0u;
+    for (RenderTargetEntry &entry : presenter->render_targets) {
+        if (entry.sizing == kSizeGuest) continue;
+        const bool from_main = entry.sizing == kSizeMain;
+        const uint32_t w = from_main ? width : scaledSize(presenter, entry.desc.width);
+        const uint32_t h = from_main ? height : scaledSize(presenter, entry.desc.height);
+        if (w == entry.host_width && h == entry.host_height) continue;
+        const GLuint texture = createTexture2D(GL_RGBA8, w, h, 1u);
+        if (texture == 0u) continue;
+        blitColor(presenter, entry.texture, entry.host_width, entry.host_height, texture, w, h);
+        retireTexture(presenter, entry.texture);
+        entry.texture = texture;
+        entry.host_width = w;
+        entry.host_height = h;
+        ++colors;
+    }
+    for (size_t i = 0u; i < presenter->depth_targets.size();) {
+        DepthTargetEntry &entry = presenter->depth_targets[i];
+        if (!entry.host_main && entry.host_width == entry.desc.width) { ++i; continue; }
+        forgetFramebuffers(presenter, 0u, entry.renderbuffer);
+        glDeleteRenderbuffers(1, &entry.renderbuffer);
+        presenter->target_bytes -= entry.bytes;
+        entry = presenter->depth_targets.back();
+        presenter->depth_targets.pop_back();
+        ++depths;
+    }
+    ++presenter->texture_generation;
+    presenter->segment.color = presenter->segment.depth = 0u;
+    presenter->last_bound = BoundTarget{};
+    releaseRetiredTextures(presenter);
+    std::fprintf(stderr, "[nx] resolution: %ux%u -> %ux%u (targets %u, depth %u)\n", old_width, old_height,
+        width, height, colors, depths);
+}
+
 void pollHost(RecompD3dPresenter *presenter)
 {
 #ifdef __SWITCH__
@@ -2812,6 +3091,7 @@ void pollHost(RecompD3dPresenter *presenter)
     const u64 held = padGetButtons(&presenter->pad);
     const u64 combo = HidNpadButton_ZL | HidNpadButton_ZR | HidNpadButton_Minus | HidNpadButton_Plus;
     if ((held & combo) == combo) presenter->close_requested = true;
+    quickMenuInput(presenter, padGetButtonsDown(&presenter->pad));
 #else
     (void)presenter;
 #endif
@@ -2936,6 +3216,65 @@ void drawWindowOverlay(RecompD3dPresenter *presenter)
     presenter->applied_valid = false;
 }
 
+/* The quick menu's panel, centered on the window, over the game. */
+void drawQuickMenu(RecompD3dPresenter *presenter)
+{
+    if (!quick_menu_open.load(std::memory_order_relaxed)) return;
+    const int width = static_cast<int>(presenter->window_width), height = static_cast<int>(presenter->window_height);
+    const int dot = std::max(2, height / 180), small = std::max(2, dot * 3 / 4);
+    char graphics[24];
+    if (quick_menu.resolution)
+        std::snprintf(graphics, sizeof graphics, "%uP", kQuickHeights[quick_menu.resolution - 1]);
+    else
+        std::snprintf(graphics, sizeof graphics, "DYNAMIC");
+    const char *const names[2] = {"GRAPHICS", "FPS"};
+    const char *const values[2] = {graphics, quick_menu.fps ? "ON" : "OFF"};
+    char rows[2][48];
+    for (int r = 0; r < 2; ++r) {
+        if (quick_menu.row == r)
+            std::snprintf(rows[r], sizeof rows[r], "> %-10s < %s >", names[r], values[r]);
+        else
+            std::snprintf(rows[r], sizeof rows[r], "  %-10s   %s", names[r], values[r]);
+    }
+    char notes[2][64] = {};
+    if (quick_menu.row == 0) {
+        if (quick_menu.resolution)
+            std::snprintf(notes[0], sizeof notes[0], "THE 3D HELD AT %s", graphics);
+        else
+            std::snprintf(notes[0], sizeof notes[0], "DYNAMIC: %uP TO %uP, THE HIGHEST THE GPU HOLDS", kDynamicSteps[0],
+                kDynamicSteps[kDynamicStepCount - 1]);
+        std::snprintf(notes[1], sizeof notes[1], "3D NOW AT %uP", mainHeight(presenter));
+    } else {
+        std::snprintf(notes[0], sizeof notes[0], "THE FRAME COUNTER IN THE CORNER");
+    }
+    const char *const help = "UP/DOWN: ROW   LEFT/RIGHT: CHANGE   R3: CLOSE (SAVED)";
+
+    const int big_line = 10 * dot, small_line = 10 * small;
+    const int text_width = std::max({static_cast<int>(std::strlen(rows[0])) * 6 * dot,
+        static_cast<int>(std::strlen(help)) * 6 * small, static_cast<int>(std::strlen(notes[0])) * 6 * small});
+    const int panel_width = text_width + 8 * dot;
+    const int panel_height = 2 * dot + 3 * big_line + 3 * small_line + 3 * dot;
+    const int panel_left = (width - panel_width) / 2, left = panel_left + 4 * dot;
+    const int panel_top = (height + panel_height) / 2;  // window rows count up
+    glEnable(GL_SCISSOR_TEST);
+    const float shade[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    glScissor(panel_left, panel_top - panel_height, panel_width, panel_height);
+    glClearBufferfv(GL_COLOR, 0, shade);
+    const float white[4] = {0.9f, 0.9f, 0.9f, 1.0f}, grey[4] = {0.6f, 0.6f, 0.6f, 1.0f},
+        selected[4] = {1.0f, 0.85f, 0.1f, 1.0f};
+    int top = panel_top - 2 * dot;
+    drawOverlayText(left, top, dot, "QUICK MENU", white);
+    top -= big_line + dot;
+    for (int r = 0; r < 2; ++r, top -= big_line)
+        drawOverlayText(left, top, dot, rows[r], quick_menu.row == r ? selected : grey);
+    top -= dot;
+    for (int n = 0; n < 2; ++n, top -= small_line)
+        if (notes[n][0] != '\0') drawOverlayText(left, top, small, notes[n], white);
+    drawOverlayText(left, top - dot, small, help, grey);
+    glDisable(GL_SCISSOR_TEST);
+    presenter->applied_valid = false;
+}
+
 /* Once a second, with the render line: GPU milliseconds per frame by target
    size (largest first), with the draws and draw kinds that went to it. The
    timestamps bracket each segment's draw loop as the GPU runs it. */
@@ -3006,7 +3345,9 @@ void timeGpuFrame(RecompD3dPresenter *presenter)
             target->width = timing.width;
             target->height = timing.height;
         }
-        target->ms += end > begin ? (end - begin) / 1.0e6 : 0.0;
+        const double busy = end > begin ? (end - begin) / 1.0e6 : 0.0;
+        target->ms += busy;
+        presenter->dynamic_busy_ms += busy;
         target->draws += timing.draws;
         ++target->segments;
         for (unsigned k = 0u; k < kKindCount; ++k) target->kinds[k] += timing.kinds[k];
@@ -3078,6 +3419,7 @@ RecompD3dPresenterError submitPresent(RecompD3dPresenter *presenter, const Recom
         }
     }
     drawWindowOverlay(presenter);
+    drawQuickMenu(presenter);
     stage("eglSwapBuffers");
     eglSwapBuffers(presenter->display, presenter->surface);
     stage("present done");
@@ -3088,6 +3430,9 @@ RecompD3dPresenterError submitPresent(RecompD3dPresenter *presenter, const Recom
     /* Keep the presented guest frame for GetBackBuffer(-1) once a draw has used it. */
     if (presenter->previous_frame != 0u) copyGuestBuffer(presenter, presenter->previous_frame);
     ++presenter->present_count;
+    stepDynamicResolution(presenter);
+    if (presenter->wanted_height != 0u && presenter->wanted_height != mainHeight(presenter))
+        resizeMain(presenter, presenter->wanted_height);
     return RECOMP_D3D_PRESENTER_OK;
 }
 
@@ -3259,7 +3604,7 @@ bool createResources(RecompD3dPresenter *presenter)
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &white);
     presenter->white_volume = createTexture3D(1u, 1u, 1u);
     glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &white);
-    presenter->copy_mips = presenter->scale != 1.0f;
+    presenter->copy_mips = isScaled(presenter);
 
     bindFramebuffer(presenter, presenter->main_color, presenter->main_depth);
     const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -3357,6 +3702,7 @@ RecompD3dPresenterError d3d_backend_create(const RecompD3dPresenterConfig *confi
         const float value = static_cast<float>(std::atof(scale));
         if (std::isfinite(value)) created->scale = std::clamp(value, 1.0f, 3.0f);
     }
+    quickMenuStart(created);
 #ifdef __SWITCH__
     if (appletGetOperationMode() == AppletOperationMode_Console) {
         created->window_width = 1920u;

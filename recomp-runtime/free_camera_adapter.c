@@ -244,7 +244,11 @@ static void hint_panel(void)
         recomp_overlay_set_hint(&text, state.controller_hints > 0
             ? "Sticks fly  LT/RT down/up  A fast  B slow\n"
               "X camera  Y reset  D-pad left fighter\n"
+#ifdef __SWITCH__
+              "Start freeze  RB step  LB hide  D-pad right screenshot  L3 off" /* doa2u-nx: R3 is the quick menu */
+#else
               "Start freeze  RB step  LB hide  D-pad right screenshot  R3 off"
+#endif
             : "WASD fly  Q/E down/up  arrows or right-drag look  Z/X zoom\n"
               "Shift fast  Ctrl slow  C camera  R reset  \\ fighter\n"
               "P freeze  . step  H hide  F12 screenshot  F1 off");

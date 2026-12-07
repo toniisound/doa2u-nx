@@ -27,7 +27,7 @@ host layer this port started from.
 
 **Stage 3 of 3: performance.** The game runs as a libnx homebrew with an
 OpenGL 4.3 renderer on its own core, audio, input, saves and Sofdec movies.
-On a Switch with the CPU overclocked to about 1700 MHz (sys-clk), at 600p, fights run at about
+On a Switch with the CPU overclocked to about 1700 MHz (sys-clk), at 600p (fixed), fights run at about
 55–58 fps in typical scenes; the busiest ones (over 1000 draws a frame) still
 drop to the 30s–40s.
 
@@ -153,19 +153,20 @@ Compiled shaders are kept in `sdmc:/switch/doa2u-nx/shader-cache`, so the
 first boot (and the first sight of each new effect) compiles a little; later
 boots only link.
 
-At launch a large-print boot menu waits for the player, with three options:
+The game starts straight away, with no boot menu. Press **R3** in game for the
+quick menu (up/down picks a row, left/right changes it, R3 closes it):
 
-- **Resolution**: **720p** (1.5x, sharpest), **600p** (1.25x, recommended) or
-  **480p** (smoothest).
-- **Aspect ratio**: the game's own **16:9** mode or the original **4:3**.
-- **Show FPS**: **Yes** or **No**, a frame counter in the top left corner.
+- **Graphics**: **Dynamic** (default: the 3D goes between 360p and 720p, the
+  highest the GPU holds at 60 fps) or held at **720p**, **648p**, **576p**,
+  **504p**, **432p** or **360p**. Changes apply at once.
+- **FPS**: **On** or **Off**, a frame counter in the top left corner.
 
-Up/down picks an option, left/right changes it, and A on Start (or +) starts.
-The choices are remembered in `sdmc:/switch/doa2u-nx/settings.json`, which the
-game's own **PC Settings** menu also saves to: its Resolution and Screen rows
-preselect the boot menu, and Skip Intro, Unlock All, Random CPU Costumes and
-Free Camera take effect at the next start. MSAA, SMAA, Renderer, VRR and Audio
-Output have no effect on the Switch.
+The choices are saved when the menu closes, in
+`sdmc:/switch/doa2u-nx/settings.json`, which the game's own **PC Settings**
+menu also saves to: its Screen row (16:9 or 4:3), Skip Intro, Unlock All,
+Random CPU Costumes and Free Camera take effect at the next start. Resolution,
+MSAA, SMAA, Renderer, VRR and Audio Output have no effect on the Switch. With
+Free Camera on, **L3** turns the free camera on and off.
 
 The CPU is not boosted by the app, since boost mode slows the GPU; use sys-clk
 to raise the CPU clock.

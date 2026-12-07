@@ -471,65 +471,11 @@ void __wrap_exit(int code)
 
 } // extern "C"
 
-/* ---- Resolution menu ------------------------------------------------------ */
-
-/* Draws text with the console's 16x16 font scaled to size x size pixels a
-   character (16 is the font's own size), into a linear RGBA8888 framebuffer. */
-static void drawText(u32 *pixels, u32 stride, int x, int y, int size, const char *text, u32 color)
-{
-    const ConsoleFont &font = consoleGetDefault()->font;
-    const u16 *glyphs = static_cast<const u16 *>(font.gfx);
-    for (; *text != '\0'; ++text, x += size) {
-        const int index = static_cast<unsigned char>(*text) - font.asciiOffset;
-        if (index < 0 || index >= font.numChars) continue;
-        const u16 *rows = glyphs + 16 * index;
-        for (int py = 0; py < size; ++py) {
-            const int sy = y + py;
-            if (sy < 0 || sy >= 720) continue;
-            const u16 bits = rows[py * 16 / size];
-            for (int px = 0; px < size; ++px) {
-                const int sx = x + px;
-                if (sx >= 0 && sx < 1280 && (bits & (0x8000u >> (px * 16 / size)))) pixels[sy * stride + sx] = color;
-            }
-        }
-    }
-}
-
-static void fillRect(u32 *pixels, u32 stride, int x, int y, int width, int height, u32 color)
-{
-    for (int py = y; py < y + height && py < 720; ++py)
-        for (int px = x; px < x + width && px < 1280; ++px) pixels[py * stride + px] = color;
-}
-
-static int textWidth(const char *text, int size)
-{
-    return static_cast<int>(std::strlen(text)) * size;
-}
-
-/* The boot menu, on a large-print screen with no time limit: the render
-   resolution (720p 1.5x, 600p 1.25x, 480p 1x), the picture's shape (the
-   game's own 16:9 mode or 4:3) and the frame counter. Up/down picks a row,
-   left/right (or A) changes it, A on Start or + starts. The text console is
-   closed meanwhile and opened again. */
-struct ResolutionChoice {
-    const char *label, *note, *scale;
-};
-constexpr ResolutionChoice kResolutions[] = {
-    {"720p", "Sharpest", "1.5"},
-    {"600p", "Recommended", "1.25"},
-    {"480p", "Smoothest", "1"},
-};
-constexpr int kResolutionCount = sizeof kResolutions / sizeof kResolutions[0];
-
-struct BootChoice {
-    int resolution = 1;      // 600p
-    bool widescreen = true;  // 16:9
-    bool show_fps = false;
-};
+/* ---- Launcher settings ---------------------------------------------------- */
 
 /* The launcher settings: a flat JSON object of key and value text, in
-   order. The boot menu reads its choices from it and writes them back, keeping
-   every key it does not own (the game's PC Settings write the same file). */
+   order. The quick menu writes its choices back, keeping every key it does
+   not own (the game's PC Settings write the same file). */
 using SettingEntries = std::vector<std::pair<std::string, std::string>>;
 
 static SettingEntries readSettings()
@@ -596,109 +542,18 @@ static void writeSettings(const SettingEntries &entries)
     std::rename(temp.c_str(), kSettings);
 }
 
-static BootChoice chooseBootOptions()
+/* The quick menu's choices (R3, d3d_backend_gl.cpp), saved when it closes:
+   "switch_resolution" ("dynamic" or a height) and "switch_show_fps". Called on
+   the render thread; the game's PC Settings rewrite the file only when their
+   page closes, which the open quick menu keeps apart in time. */
+extern "C" void doa2u_nx_save_quick_menu(const char *resolution, bool show_fps)
 {
-    consoleExit(nullptr);
-    console_ready = false;
-    console_state = nullptr;
-    Framebuffer framebuffer;
-    const bool drawn = R_SUCCEEDED(framebufferCreate(&framebuffer, nwindowGetDefault(), 1280, 720,
-        PIXEL_FORMAT_RGBA_8888, 2));
-    if (drawn) framebufferMakeLinear(&framebuffer);
-    PadState pad;
-    padInitializeDefault(&pad);
-    constexpr u32 kBackground = 0xff201410u, kText = 0xffffffffu, kDim = 0xffa0a0a0u;
-    constexpr u32 kSelected = 0xff3060e0u;  // ABGR: orange box
-    constexpr int kRows = 4;                // resolution, aspect, fps, start
-    // The last choices, from the settings file (the game's PC Settings
-    // Resolution and Screen rows write the same keys).
-    BootChoice choice;
     SettingEntries settings = readSettings();
-    if (const std::string *height = findSetting(settings, "height")) {
-        const long lines = std::strtol(height->c_str(), nullptr, 10);
-        choice.resolution = lines >= 720 ? 0 : lines > 480 ? 1 : 2;
-    }
-    if (const std::string *screen = findSetting(settings, "screen")) choice.widescreen = *screen != "\"4:3\"";
-    else if (const std::string *wide = findSetting(settings, "widescreen")) choice.widescreen = *wide != "false";
-    if (const std::string *fps = findSetting(settings, "switch_show_fps")) choice.show_fps = *fps == "true";
-    int row = 0;
-    bool redraw = true;
-    // Ignore a press still held from the homebrew menu.
-    padUpdate(&pad);
-    u64 ignore = padGetButtons(&pad);
-    while (appletMainLoop()) {
-        padUpdate(&pad);
-        const u64 held = padGetButtons(&pad);
-        const u64 down = padGetButtonsDown(&pad) & ~ignore;
-        ignore &= held;
-        if ((down & HidNpadButton_AnyUp) && row > 0) { --row; redraw = true; }
-        if ((down & HidNpadButton_AnyDown) && row < kRows - 1) { ++row; redraw = true; }
-        if (down & HidNpadButton_Plus) break;
-        const bool left = down & HidNpadButton_AnyLeft;
-        const bool right = (down & HidNpadButton_AnyRight) || (row < 3 && (down & HidNpadButton_A));
-        if (row == 3 && (down & HidNpadButton_A)) break;
-        if (left || right) {
-            if (row == 0) {
-                // Left is sharper, right smoother, wrapping with A.
-                const int step = left ? -1 : 1;
-                choice.resolution = (choice.resolution + step + kResolutionCount) % kResolutionCount;
-            } else if (row == 1) {
-                choice.widescreen = !choice.widescreen;
-            } else if (row == 2) {
-                choice.show_fps = !choice.show_fps;
-            }
-            redraw = true;
-        }
-        if (drawn && redraw) {
-            redraw = false;
-            u32 stride = 0;
-            auto *pixels = static_cast<u32 *>(framebufferBegin(&framebuffer, &stride));
-            stride /= sizeof(u32);
-            fillRect(pixels, stride, 0, 0, 1280, 720, kBackground);
-            // Everything stays inside the TV's safe area (about 90% of the screen).
-            char title[48];
-            std::snprintf(title, sizeof title, "DOA2U NX %s", DOA2U_NX_VERSION);
-            drawText(pixels, stride, (1280 - textWidth(title, 24)) / 2, 60, 24, title, kDim);
-            const ResolutionChoice &resolution = kResolutions[choice.resolution];
-            const char *const names[3] = {"Resolution", "Aspect ratio", "Show FPS"};
-            const char *const values[3] = {resolution.label, choice.widescreen ? "16:9" : "4:3",
-                choice.show_fps ? "Yes" : "No"};
-            const char *const notes[3] = {resolution.note, choice.widescreen ? "Widescreen" : "Original", ""};
-            for (int i = 0; i < 3; ++i) {
-                const int top = 110 + i * 120;
-                if (i == row) fillRect(pixels, stride, 100, top, 1080, 105, kSelected);
-                // Names on the left; each value centered between fixed arrows,
-                // with its note centered below it.
-                const int text_top = top + (notes[i][0] ? 14 : 32);
-                drawText(pixels, stride, 140, text_top + 4, 40, names[i], i == row ? kText : kDim);
-                constexpr int kArrowLeft = 700, kArrowRight = 1100, kValueCenter = (kArrowLeft + 40 + kArrowRight) / 2;
-                drawText(pixels, stride, kArrowLeft, text_top, 40, "<", kText);
-                drawText(pixels, stride, kArrowRight, text_top, 40, ">", kText);
-                drawText(pixels, stride, kValueCenter - textWidth(values[i], 48) / 2, text_top - 4, 48, values[i], kText);
-                drawText(pixels, stride, kValueCenter - textWidth(notes[i], 24) / 2, top + 68, 24, notes[i],
-                    i == row ? kText : kDim);
-            }
-            const int start_top = 480;
-            if (row == 3) fillRect(pixels, stride, 440, start_top, 400, 90, kSelected);
-            drawText(pixels, stride, (1280 - textWidth("Start", 64)) / 2, start_top + 13, 64, "Start", kText);
-            // Two short lines: one long line ran past the screen's edges.
-            const char *const help[2] = {"Up/Down: option    Left/Right: change", "A or +: start"};
-            for (int i = 0; i < 2; ++i)
-                drawText(pixels, stride, (1280 - textWidth(help[i], 24)) / 2, 600 + i * 34, 24, help[i], kDim);
-            framebufferEnd(&framebuffer);
-        }
-        svcSleepThread(16'000'000);
-    }
-    if (drawn) framebufferClose(&framebuffer);
-    static const unsigned kHeights[kResolutionCount] = {720u, 600u, 480u};
-    putSetting(settings, "height", std::to_string(kHeights[choice.resolution]));
-    putSetting(settings, "widescreen", choice.widescreen ? "true" : "false");
-    putSetting(settings, "screen", choice.widescreen ? "\"16:9\"" : "\"4:3\"");
-    putSetting(settings, "switch_show_fps", choice.show_fps ? "true" : "false");
+    putSetting(settings, "switch_resolution", std::string("\"") + resolution + "\"");
+    putSetting(settings, "switch_show_fps", show_fps ? "true" : "false");
     writeSettings(settings);
-    console_state = consoleInit(nullptr);
-    console_ready = true;
-    return choice;
+    std::fprintf(stderr, "[nx] quick menu saved: resolution=%s fps=%d\n", resolution, show_fps ? 1 : 0);
+    flushLog();
 }
 
 int main(int argc, char **argv)
@@ -735,31 +590,41 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    // The boot choices, picked on a large-print screen that waits for the
-    // player: resolution, aspect ratio and the frame counter.
-    const BootChoice choice = chooseBootOptions();
-    const char *const scale = kResolutions[choice.resolution].scale;
-    const char *const resolution = kResolutions[choice.resolution].label;
+    // No boot menu: the picture's shape comes from the settings file (the
+    // game's PC Settings Screen row), the 3D's resolution and the frame
+    // counter from the quick menu (R3 in game), which saves them there too.
+    bool widescreen = true;
+    bool show_fps = false;
+    std::string resolution = "dynamic";
+    {
+        const SettingEntries settings = readSettings();
+        if (const std::string *screen = findSetting(settings, "screen")) widescreen = *screen != "\"4:3\"";
+        else if (const std::string *wide = findSetting(settings, "widescreen")) widescreen = *wide != "false";
+        if (const std::string *fps = findSetting(settings, "switch_show_fps")) show_fps = *fps == "true";
+        if (const std::string *res = findSetting(settings, "switch_resolution")) {
+            resolution = *res;
+            resolution.erase(std::remove(resolution.begin(), resolution.end(), '"'), resolution.end());
+        }
+    }
     // The game's own 16:9 mode or its 4:3 one, paced at 60 Hz. The kernel's
     // XC_VIDEO and XC_AUDIO settings follow these, as the launcher sets them
     // on PC. The console outputs stereo.
-    setenv("RECOMP_D3D_WIDESCREEN", choice.widescreen ? "1" : "0", 1);
+    setenv("RECOMP_D3D_WIDESCREEN", widescreen ? "1" : "0", 1);
     // The game's PC Settings read and save the same file.
     setenv("RECOMP_LAUNCHER_SETTINGS", kSettings, 1);
     // The runtime's frame counter (F3 on PC), shown from the start.
-    if (choice.show_fps) setenv("RECOMP_PERF_OVERLAY", "1", 1);
+    if (show_fps) setenv("RECOMP_PERF_OVERLAY", "1", 1);
     else unsetenv("RECOMP_PERF_OVERLAY");
     unsetenv("RECOMP_AUDIO_SURROUND");
-    // The game renders 480 lines: 1.5x is 720, 1.25x is 600.
-    setenv("RECOMP_D3D_SCALE", scale, 1);
+    // "dynamic" (480 to 720 lines by the GPU's time) or a fixed height.
+    setenv("DOA2U_NX_RESOLUTION", resolution.c_str(), 1);
     // Compiled draw shaders persist on the SD card, so later boots skip
     // glslang and SPIRV-Cross and only link them.
     mkdir(kShaderCache, 0777);
     setenv("RECOMP_SHADER_CACHE", kShaderCache, 1);
-    std::fprintf(stderr, "[nx] boot options: widescreen=%d scale=%s (%s) fps=%d\n", choice.widescreen ? 1 : 0, scale,
-        resolution, choice.show_fps ? 1 : 0);
-    std::printf("DOA2U NX %s\n\nResolution: %s  Aspect: %s  FPS: %s\n", DOA2U_NX_VERSION, resolution,
-        choice.widescreen ? "16:9" : "4:3", choice.show_fps ? "yes" : "no");
+    std::fprintf(stderr, "[nx] boot options: widescreen=%d resolution=%s fps=%d\n", widescreen ? 1 : 0,
+        resolution.c_str(), show_fps ? 1 : 0);
+    std::printf("DOA2U NX %s\n\nPress R3 in game for the quick menu (resolution, FPS).\n", DOA2U_NX_VERSION);
     std::printf("Starting...\n");
     consoleUpdate(nullptr);
     mutexInit(&console_mutex);

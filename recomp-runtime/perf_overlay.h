@@ -25,6 +25,9 @@ typedef struct RecompPerfMeter {
 const char *recomp_perf_meter_frame(RecompPerfMeter *meter, double now_ms, bool f3_down);
 /* The runner's overlay hook: counts and draws the meter once per shown frame. */
 void recomp_perf_overlay(const RecompD3dPresenterTarget *target);
+/* doa2u-nx: the counter shown or hidden from another thread (the Switch quick menu). */
+void recomp_perf_overlay_set_shown(bool shown);
+bool recomp_perf_overlay_shown(void);
 
 #ifdef __cplusplus
 }

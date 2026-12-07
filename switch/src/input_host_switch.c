@@ -32,6 +32,11 @@ enum {
 static PadState pads[NX_PORT_COUNT];
 static bool initialized;
 
+/* The quick menu (d3d_backend_gl.cpp): opened and closed with player 1's R3,
+   driven with the D-pad; meanwhile player 1's pad is held still for the game. */
+extern bool doa2u_nx_quick_menu_open(void);
+static RecompInputCaptureHook capture_hook;
+
 static void initialize(void)
 {
     if (initialized) return;
@@ -100,6 +105,28 @@ bool recomp_input_host_sample(uint32_t port, RecompInputGamepad *gamepad)
     gamepad->thumb_ly = clamp_axis(left.y);
     gamepad->thumb_rx = clamp_axis(right.x);
     gamepad->thumb_ry = clamp_axis(right.y);
+
+    if (port == 0u) {
+        /* Player 1's R3 is the quick menu's own. */
+        gamepad->buttons &= (uint16_t)~XBOX_RIGHT_THUMB;
+        if (doa2u_nx_quick_menu_open()) {
+            memset(gamepad, 0, sizeof *gamepad);
+            return true;
+        }
+    }
+    /* The free camera (PC Settings, Free Camera On) toggles with player 1's
+       L3 here: its hook takes the right stick's click, so L3 is handed to it
+       as that and kept from the game, as the desktop hosts keep R3. */
+    if (capture_hook != NULL) {
+        uint16_t stick_clicks = 0u;
+        if (port == 0u) {
+            if (gamepad->buttons & XBOX_LEFT_THUMB) stick_clicks = XBOX_RIGHT_THUMB;
+            gamepad->buttons &= (uint16_t)~XBOX_LEFT_THUMB;
+        } else {
+            stick_clicks = gamepad->buttons & (XBOX_LEFT_THUMB | XBOX_RIGHT_THUMB);
+        }
+        capture_hook(port, gamepad, stick_clicks);
+    }
     return true;
 }
 
@@ -117,9 +144,7 @@ void recomp_input_host_stop_vibration(void)
 
 /* Desktop-only pieces of input_host_win32.h: the Switch has no keyboard or
    mouse, so no runtime key is ever down and no drag starts. The capture hook
-   (the free camera's) is kept but never called: its toggle is a desktop key
-   or the right stick's click, which this host passes to the game as before. */
-static RecompInputCaptureHook capture_hook;
+   (the free camera's) is called from recomp_input_host_sample above. */
 
 bool recomp_input_host_pad_connected(uint32_t port)
 {

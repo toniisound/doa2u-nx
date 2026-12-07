@@ -28,15 +28,37 @@ const char *recomp_perf_meter_frame(RecompPerfMeter *meter, double now_ms, bool 
     return meter->shown && meter->line[0] != '\0' ? meter->line : NULL;
 }
 
+/* doa2u-nx: the Switch quick menu (R3) shows and hides the counter from the
+   render thread; the request is taken by the game thread's next frame. */
+static volatile int shown_request = -1;
+static volatile bool shown_now;
+
+void recomp_perf_overlay_set_shown(bool shown)
+{
+    shown_request = shown ? 1 : 0;
+    shown_now = shown;
+}
+
+bool recomp_perf_overlay_shown(void)
+{
+    return shown_now;
+}
+
 void recomp_perf_overlay(const RecompD3dPresenterTarget *target)
 {
     static RecompPerfMeter meter;
     static bool configured;
     if (!configured) {
-        /* A launcher can show the counter from the start (the Switch boot menu). */
+        /* A launcher can show the counter from the start (the Switch's saved choice). */
         const char *shown = getenv("RECOMP_PERF_OVERLAY");
         meter.shown = shown != NULL && strcmp(shown, "0") != 0;
+        if (shown_request < 0) shown_now = meter.shown;
         configured = true;
+    }
+    const int request = shown_request;
+    if (request >= 0) {
+        meter.shown = request != 0;
+        shown_request = -1;
     }
     /* SDL's clock is monotonic, so clock changes cannot skew it. */
     const char *line = recomp_perf_meter_frame(&meter, (double)SDL_GetTicksNS() / 1e6,
