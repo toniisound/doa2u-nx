@@ -65,11 +65,23 @@ void recomp_perf_overlay(const RecompD3dPresenterTarget *target, unsigned output
         recomp_input_host_key(RECOMP_INPUT_HOST_KEY_F3));
     if (line == NULL) return;
     char combined[80];
+    uint32_t text_color = 0xffffffffu;
+#ifdef __SWITCH__
+    /* doa2u-nx: the quick menu's counter is the frame rate alone ("60 FPS"). */
+    (void)output_fps;
+    const char *end = strstr(line, " FPS");
+    snprintf(combined, sizeof combined, "%.*s FPS", end != NULL ? (int)(end - line) : 0, line);
+    line = combined;
+    /* Green from 55, yellow from 40, red below. */
+    const int fps = atoi(line);
+    text_color = fps >= 55 ? 0xff40ff40u : fps >= 40 ? 0xffffe040u : 0xffff4040u;
+#else
     if (output_fps > 0u) {
         snprintf(combined, sizeof combined, "%u OUT  %s", output_fps, line);
         line = combined;
     }
+#endif
     recomp_overlay_rect(4.0f, 4.0f, recomp_overlay_text_width(line, 2.0f) + 12.0f, 26.0f, 0xb0000000u);
-    recomp_overlay_text(10.0f, 10.0f, 2.0f, 0xffffffffu, line);
+    recomp_overlay_text(10.0f, 10.0f, 2.0f, text_color, line);
     recomp_overlay_submit(target, recomp_overlay_display_aspect());
 }
